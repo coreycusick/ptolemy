@@ -7,10 +7,11 @@ E=${E:-./epicycle}   # G4-capable isolated engine; do not point at an unpatched 
 mkdir -p build
 case "${1-}" in
 ""|--test) ;;
-*) echo "Usage: $0 [--test]" >&2; exit 2 ;;
+--ios) exec sh tools/build-ios.sh ;; # Ptolemy for iOS (PT_IOS_SDK=iphonesimulator for the Simulator)
+*) echo "Usage: $0 [--test | --ios]" >&2; exit 2 ;;
 esac
 if [ "$#" -gt 1 ]; then
-    echo "Usage: $0 [--test]" >&2
+    echo "Usage: $0 [--test | --ios]" >&2
     exit 2
 fi
 CF="-std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror -Iinclude"

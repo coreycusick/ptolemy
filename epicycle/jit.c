@@ -28,22 +28,42 @@
 #include <sys/time.h>
 #include <ucontext.h>
 #endif
-/* A user-mode host on Darwin (macOS, iOS; PT_SOFTMMU without HVF): code memory is MAP_JIT, writable or executable per
- * thread (jit_write), and x18 is the platform register. The HVF engine writes its code through its own mapping. */
+/* A user-mode host on Darwin (macOS, iOS; PT_SOFTMMU without HVF): x18 is the platform register. Code memory on macOS
+ * is MAP_JIT, writable or executable per thread (jit_write); iOS has no per-thread switch, so there (and on macOS with
+ * PT_JIT_MIRROR=1) the code is written through one mapping and runs from a second, read-execute mapping of the same
+ * pages, jit_delta bytes away - the arrangement the VM already has (jit_mirror). The HVF engine writes its code through
+ * its own mapping. */
 #if defined(__APPLE__) && !defined(PT_HVF)
+#include <TargetConditionals.h>
 #include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #define PT_DARWIN_USER 1
-#define PT_MAP_JIT MAP_JIT
-static void jit_write(int on) {
-    pthread_jit_write_protect_np(!on);
-}
-#else
-#define PT_DARWIN_USER 0
+#if TARGET_OS_IPHONE
 #define PT_MAP_JIT 0
+#define PT_JIT_MIRROR_DEFAULT 1
 static void jit_write(int on) {
     (void)on;
 }
+#else
+#define PT_MAP_JIT MAP_JIT
+#define PT_JIT_MIRROR_DEFAULT 0
+static int jit_mirror;
+static void jit_write(int on) {
+    if (!jit_mirror)
+        pthread_jit_write_protect_np(!on);
+}
+#endif
+#else
+#define PT_DARWIN_USER 0
+#define PT_MAP_JIT 0
+#define PT_JIT_MIRROR_DEFAULT 0
+static void jit_write(int on) {
+    (void)on;
+}
+#endif
+#if !defined(__APPLE__) || defined(PT_HVF) || TARGET_OS_IPHONE
+static int jit_mirror; // code written at buf, run at buf + jit_delta (a second mapping; not the VM's)
 #endif
 
 enum {
@@ -193,6 +213,46 @@ static uint32_t jc_set(uint32_t x) { // the first cell of the set of x = pc ^ SR
 void *jit_vm_buf;
 size_t jit_vm_size;
 int64_t jit_delta;
+/* jit_mirror: n bytes written here and executed jit_delta bytes away - an anonymous read-write mapping and a second,
+ * read-execute mapping of its pages (vm_remap, as QEMU's split W^X on Darwin). MAP_FAILED when the host refuses code
+ * (an iOS process without JIT permission). */
+static uint32_t *mirror_alloc(size_t n) {
+#ifdef __APPLE__
+    void *rw = mmap(0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (rw == MAP_FAILED)
+        return MAP_FAILED;
+    vm_address_t rx = 0;
+    vm_prot_t cur, max;
+    kern_return_t k = vm_remap(mach_task_self(), &rx, n, 0, VM_FLAGS_ANYWHERE, mach_task_self(), (vm_address_t)rw, FALSE,
+                               &cur, &max, VM_INHERIT_NONE);
+    if (k != KERN_SUCCESS) {
+        fprintf(stderr, "ptolemy: JIT code mirror: vm_remap %d\n", (int)k);
+        return MAP_FAILED;
+    }
+    if (mprotect((void *)rx, n, PROT_READ | PROT_EXEC)) {
+        perror("ptolemy: JIT code mirror: no execute permission (is JIT enabled for this app?)");
+        return MAP_FAILED;
+    }
+    jit_delta = (int64_t)rx - (int64_t)(uintptr_t)rw;
+    fprintf(stderr, "ptolemy: JIT code written at %p, run at %p\n", rw, (void *)rx);
+    return rw;
+#else
+    (void)n;
+    fprintf(stderr, "ptolemy: PT_JIT_MIRROR is for Darwin hosts\n");
+    return MAP_FAILED;
+#endif
+}
+static uint32_t *jit_tramp_w; // the trampoline where it was written (jit_tramp, set before mirror_enter is used)
+/* enter() with jit_mirror: the trampoline and the block at their run addresses. */
+static int mirror_enter(CPU *c, void *code) {
+    int (*t)(CPU *, void *) = (int (*)(CPU *, void *))(void *)((char *)jit_tramp_w + jit_delta);
+    return t(c, (char *)code + jit_delta);
+}
+/* The instruction cache for code written at [a, b): where it runs (jit_mirror: the execute mapping). */
+static void jit_flush(void *a, void *b) {
+    int64_t d = jit_mirror ? jit_delta : 0;
+    __builtin___clear_cache((char *)a + d, (char *)b + d);
+}
 PT_CPU_LOCAL JC *jit_vm_jc;
 PT_CPU_LOCAL uint64_t jit_vm_jc_va;
 uint8_t *jit_vm_cm;
@@ -3280,7 +3340,7 @@ static void srsw_gen(void) {
     E(0x9E660000 | 24u << 5 | T1);
     E(0x9E660000 | 0u << 5 | T2);
     E(0xD65F03C0); // fmov x17, d24; fmov x30, d0; ret
-    __builtin___clear_cache((char *)srsw_fn, (char *)cp);
+    jit_flush(srsw_fn, cp);
     code0 = cp;
 }
 /* After "cmp srgen, srgen_ok" at an rfi/mtmsr into DR=1: the branch to patch to the environment exit, taken when the SRs
@@ -3372,7 +3432,7 @@ static void settle_gen(void) {
                 fp_fma_fast(in, 0, (int)sgl);
             b_to(ok);
         }
-    __builtin___clear_cache((char *)settle_fn, (char *)cp);
+    jit_flush(settle_fn, cp);
     code0 = cp;
     fpr_at = at;
     fp_hoist = hoist;
@@ -6902,14 +6962,14 @@ static uint32_t *translate(CPU *c, uint32_t pc0, uint32_t ra0) { // ra0: physica
     cwr = 0;
     rwr = 0; // before the prologue the VR registers hold another block's values: nothing to store
     exit_why(pc0, X_LOOKUP); // exit before the prologue: the block's first instruction becomes a b here
-    __builtin___clear_cache((char *)blk_start, (char *)cp);
+    jit_flush(blk_start, cp);
     insert(pc0 | KF, blk_pg, blk_start);
     st_blocks++;
     int32_t d = dead_ix[hix(pc0 | KF, blk_pg) & 0xffff] -
                 1; // the previous translation was dropped: old links to it come here
     if (d >= 0 && d < nblk && blk[d].isdead && blk[d].key == (pc0 | KF) && blk[d].ppg == blk_pg) {
         b_at(blk[d].code, blk_start);
-        __builtin___clear_cache((char *)blk[d].code, (char *)(blk[d].code + 1));
+        jit_flush(blk[d].code, blk[d].code + 1);
     }
     uint32_t q = ra0 >> 12;
     if (pp_gen[q] != gen) {
@@ -7030,14 +7090,17 @@ static void init(CPU *c) {
         int mb = getenv("PT_JIT_CODE_MB") ? atoi(getenv("PT_JIT_CODE_MB")) : jit_softmmu ? 128 : 64;
         if (mb < 16 || mb > 128)
             mb = 64;
-        buf = mmap(0, (size_t)mb << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | PT_MAP_JIT, -1, 0);
+        jit_mirror = envi("PT_JIT_MIRROR", PT_JIT_MIRROR_DEFAULT);
+        buf = jit_mirror ? mirror_alloc((size_t)mb << 20)
+                         : mmap(0, (size_t)mb << 20, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                MAP_PRIVATE | MAP_ANONYMOUS | PT_MAP_JIT, -1, 0);
         jit_write(1);
         if (buf == MAP_FAILED) {
             perror("jit mmap");
             exit(1);
         }
         bufend = buf + ((size_t)mb << 20) / 4;
-        cp = jit_tramp = buf;
+        cp = jit_tramp = jit_tramp_w = buf;
         E(0xA9800000 | (uint32_t)(-20 & 0x7f) << 15 | 30u << 10 | 31u << 5 | 29); // stp x29,x30,[sp,#-160]!
         for (int i = 0; i < 5; i++)
             E(0xA9000000 | (uint32_t)(2 + 2 * i) << 15 | (uint32_t)(20 + 2 * i) << 10 | 31u << 5 |
@@ -7050,7 +7113,7 @@ static void init(CPU *c) {
         load_guest();
         E(0xD61F0000 | T1 << 5); // br x17
         exit_common = cp;
-        jit_fault_exit = cp;
+        jit_fault_exit = (char *)cp + (jit_mirror ? jit_delta : 0); // where a fault handler resumes: run address
         store_guest();
         ldrw(0, ENV, OFF(jit_exit));
         for (int i = 0; i < 5; i++)
@@ -7060,7 +7123,7 @@ static void init(CPU *c) {
             E(0x6D400000 | (12 + 2 * i) << 15 | (9 + 2 * i) << 10 | 31u << 5 | (8 + 2 * i));
         E(0xA8C00000 | 20u << 15 | 30u << 10 | 31u << 5 | 29);
         E(0xD65F03C0); // ldp x29,x30,[sp],#160; ret
-        enter = (int (*)(CPU *, void *))(void *)jit_tramp;
+        enter = jit_mirror ? mirror_enter : (int (*)(CPU *, void *))(void *)jit_tramp;
     }
     init_cpu(c);
     zbase = jit_softmmu ? 0 : jit_zbase >= 0 ? jit_zbase : (!c->mem && !env_on("PT_NOZB"));
@@ -7131,6 +7194,7 @@ static void init(CPU *c) {
         E(k < 4 ? 0x03020100u + 0x04040404u * k : 0x0c0d0e0fu - 0x04040404u * (k - 4));
     if (jit_softmmu && jit_sm_miss && !jit_vm_buf)
         sm_stub_emit(); // before the first block: sm_base branches to it
+    jit_flush(buf, cp); // the trampoline, the exits and the stub
     code0 = cp;
     if (!check && ((fp_lazy_enabled && !fp_old) || (jit_vm_buf && jsys))) {
         if (fp_lazy_enabled && !fp_old)
@@ -7398,7 +7462,7 @@ static void kill_block(
     blk[i].isdead = 1;
     dead_ix[hix(blk[i].key, blk[i].ppg) & 0xffff] = i + 1;
     b_at(blk[i].code, blk[i].dead);
-    __builtin___clear_cache((char *)blk[i].code, (char *)(blk[i].code + 1)); // jump-cache cells and links
+    jit_flush(blk[i].code, blk[i].code + 1); // jump-cache cells and links
     for (uint32_t h = hix(blk[i].key, blk[i].ppg); ht[h].epoch == gen;
          h = (h + 1) & (HT - 1)) // to it now reach the "dead" exit
         if (ht[h].code == blk[i].code) {
@@ -8334,7 +8398,7 @@ void jit_run(
             code = block(c);
             if (code && g == gen && !nolink && !check) {
                 b_at(site, code);
-                __builtin___clear_cache((char *)site, (char *)(site + 1));
+                jit_flush(site, site + 1);
             }
             break;
         }

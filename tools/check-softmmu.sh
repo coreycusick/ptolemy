@@ -84,6 +84,20 @@ if [ "$(uname -s)" = Linux ]; then # (host mappings: Linux only; GNU date for th
 else
     time env PT_SOFTMMU=1 $B/pt "$T/bin/membench.elf"
 fi
+if [ "$(uname -s)" = Darwin ]; then # the iOS arrangement of JIT code: written through one mapping, run from another
+    echo "== JIT code through a mirror mapping (PT_JIT_MIRROR=1, as on iOS)"
+    for n in 1 2 3 7; do
+        env PT_JIT_MIRROR=1 PT_SOFTMMU=1 $B/pt -s "$T/bin/sys$n.elf" > "$B/sys$n.mirror.bin" 2> "$B/sys$n.mirror.err"
+        if cmp -s "$B/sys$n.mirror.bin" "$T/ref/sys$n.bin"; then ok "sys$n mirror"; else bad "sys$n mirror (see $B/sys$n.mirror.err)"; fi
+    done
+    for t in ops2 fp vmxops; do
+        env PT_G4=1 PT_VMX_NEON=1 PT_VMX_INT2=1 $B/pt -i "$T/bin/$t.elf" > /dev/null 2>&1
+        e=$?
+        env PT_G4=1 PT_VMX_NEON=1 PT_VMX_INT2=1 PT_JIT_MIRROR=1 PT_SOFTMMU=1 $B/pt "$T/bin/$t.elf" > /dev/null 2> "$B/$t.mirror.err"
+        r=$?
+        if [ "$r" = "$e" ]; then ok "$t mirror (hash $r)"; else bad "$t mirror: $r, interpreter $e"; fi
+    done
+fi
 echo "== stats (sys2: MMU on)"
 PT_SOFTMMU=1 PT_STATS=1 $B/pt -s "$T/bin/sys2.elf" 2>&1 > /dev/null | grep -E "softmmu|DSI" | tee "$B/stats.txt"
 echo "passed $pass, failed $fail"

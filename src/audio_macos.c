@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "audio.h"
 #include <AudioUnit/AudioUnit.h>
+#include <TargetConditionals.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -40,8 +41,13 @@ PtAudioHost *pt_audio_open(PtPcm *pcm, int32_t *result) {
             *result = -ENOMEM;
         return NULL;
     }
+#if TARGET_OS_IPHONE /* iOS: the device's output unit (the app sets up its audio session) */
+    AudioComponentDescription desc = {kAudioUnitType_Output, kAudioUnitSubType_RemoteIO, kAudioUnitManufacturer_Apple, 0,
+                                      0};
+#else
     AudioComponentDescription desc = {kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput,
                                       kAudioUnitManufacturer_Apple, 0, 0};
+#endif
     AudioComponent component = AudioComponentFindNext(NULL, &desc);
     if (!component)
         goto fail;

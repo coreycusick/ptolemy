@@ -494,8 +494,21 @@ stands; `sh tools/check-softmmu.sh` runs the CPU tests through it on AArch64 Lin
 The machine runs on it too: `epicycle/nohv.c` gives `src/firmware.c` the calls it made to Hypervisor.framework
 (guest mappings and their protection for the Radeon's and the Voodoo's guarded memory, the guest's counter), and the
 CPU runs on its own thread as ordinary code. `PT_ENGINE_SOFTMMU=1 sh build.sh` (or `tools/build-optics.sh`) builds
-that engine as `build/ptolemy-engine-softmmu`; one CPU, so not the Dual G4. Next: an iOS front end (UIKit, the
-user-mode network, Metal as it is) and the JIT's code memory as a mirrored mapping.
+that engine as `build/ptolemy-engine-softmmu`; one CPU, so not the Dual G4.
+
+### iOS
+
+`sh build.sh --ios` (`tools/build-ios.sh`; `PT_IOS_SDK=iphonesimulator` for the Simulator) builds the same engine
+into an iOS app, `build/ios/<sdk>/Ptolemy.app` and `Ptolemy.ipa`: `src/ios/ptolemy_ios.m` takes the place of the
+Mac's window and launcher (a Metal view with the window's shaders; touch as the mouse, two-finger tap a right click,
+three-finger tap the on-screen keyboard; a hardware keyboard, mouse or trackpad as they are). JIT code is written
+through one mapping and runs from a second, read-execute one (`PT_JIT_MIRROR`, the default on iOS); the app needs JIT
+permission and the extended-addressing and increased-memory-limit entitlements (`ios/Ptolemy.entitlements`). One
+machine from the app's Documents folder (Files: On My iPhone > Ptolemy): a `.sparsebundle` disk (the Mac's, as it
+is), an optional `.iso`/`.cdr` to boot from, `ptolemy-env.txt` and `ptolemy-args.txt` to change the engine's
+environment or arguments, and the run's `session.log`. Not on iOS yet: vmnet (the user-mode NAT is used), the web
+gateway and Antikythera, the camera, `.dmg` media (hdiutil), a launcher, restarting in place (a guest restart ends
+the run; open the app again).
 
 ## Building
 
