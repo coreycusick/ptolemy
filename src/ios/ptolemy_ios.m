@@ -502,25 +502,86 @@ static void send_relative(int dx, int dy, unsigned buttons, int wheel) {
     PtInputEvent e = {.type = PT_INPUT_RELATIVE, .buttons = buttons, .x = dx, .y = dy, .wheel = wheel};
     sink.send(sink.opaque, &e);
 }
-/* Brushed titanium: a soft vertical gradient with faint horizontal grain. */
-static void titanium(CGContextRef g, CGRect r, BOOL lid) {
+/* The laptop look's skins: materials and colors of the eras, drawn as Ptolemy's own laptop (no maker's marks). corner
+ * and rim are fractions of the half's smaller side and of its width; aspect is the lid screen's. */
+typedef struct {
+    const char *key, *name;
+    unsigned top, bottom, rim;
+    CGFloat corner, rimWidth;
+    int grain; /* brushed metal */
+    unsigned bezel, screenFrame; /* screenFrame: a dark frame around the screen in a light bezel; 0 none */
+    unsigned well, key_, keyLit, keyEdge, keyText;
+    CGFloat keyAlpha, hiAlpha, edgeAlpha;
+    unsigned pad, padEdge, button, hinge, hingeLine, label;
+    CGFloat aspect;
+} Skin;
+static const Skin skins[] = {
+    {"titanium", "Titanium", 0xCED0D1, 0xB4B6B9, 0, 0.03, 0, 1, 0x141516, 0, 0x0C0C0D, 0x1A1B1D, 0x3E4246, 0x000000,
+     0xD9DCDF, 0.94, 0.10, 0.7, 0xB4B8BB, 0x7E8286, 0xBDC1C4, 0x2C2E30, 0x6A6D70, 0xC9CCCF, 1.5},
+    {"white", "White", 0xF7F7F5, 0xE2E2DF, 0, 0.07, 0, 0, 0xF1F1EF, 0x1B1B1C, 0xD6D6D2, 0xFBFBF9, 0xDCDCD8, 0x8F8F8B,
+     0x5E6166, 1.0, 0.55, 0.55, 0xEDEDEA, 0xBFBFBB, 0xF3F3F0, 0xCFCFCB, 0xFFFFFF, 0x9A9C9F, 4.0 / 3},
+    {"bronze", "Bronze", 0x2C2C2E, 0x1C1C1E, 0, 0.05, 0, 0, 0x111112, 0, 0x0F0F10, 0x6C5034, 0x8C6A46, 0x000000,
+     0xF1E4D2, 0.93, 0.14, 0.7, 0x29292B, 0x434346, 0x2F2F32, 0x101011, 0x3A3A3C, 0x8E8E92, 4.0 / 3},
+    {"clamshell-tangerine", "Clamshell, Tangerine", 0xF2F3F4, 0xD9DBDD, 0xF08A24, 0.2, 0.035, 0, 0xE3E4E6, 0x2A2A2C,
+     0xCED0D3, 0xF5F6F7, 0xD3D5D8, 0x9A9C9F, 0x45484D, 0.95, 0.45, 0.5, 0xE7E8EA, 0xF08A24, 0xF4A65A, 0xF08A24,
+     0xFFFFFF, 0x8A8D91, 4.0 / 3},
+    {"clamshell-blueberry", "Clamshell, Blueberry", 0xF2F3F4, 0xD9DBDD, 0x2F7DC6, 0.2, 0.035, 0, 0xE3E4E6, 0x2A2A2C,
+     0xCED0D3, 0xF5F6F7, 0xD3D5D8, 0x9A9C9F, 0x45484D, 0.95, 0.45, 0.5, 0xE7E8EA, 0x2F7DC6, 0x6FA6DA, 0x2F7DC6,
+     0xFFFFFF, 0x8A8D91, 4.0 / 3},
+    {"clamshell-lime", "Clamshell, Lime", 0xF2F3F4, 0xD9DBDD, 0x8CC63F, 0.2, 0.035, 0, 0xE3E4E6, 0x2A2A2C, 0xCED0D3,
+     0xF5F6F7, 0xD3D5D8, 0x9A9C9F, 0x45484D, 0.95, 0.45, 0.5, 0xE7E8EA, 0x8CC63F, 0xB3DA7E, 0x8CC63F, 0xFFFFFF,
+     0x8A8D91, 4.0 / 3},
+    {"clamshell-indigo", "Clamshell, Indigo", 0xF2F3F4, 0xD9DBDD, 0x3C3F92, 0.2, 0.035, 0, 0xE3E4E6, 0x2A2A2C,
+     0xCED0D3, 0xF5F6F7, 0xD3D5D8, 0x9A9C9F, 0x45484D, 0.95, 0.45, 0.5, 0xE7E8EA, 0x3C3F92, 0x7477B8, 0x3C3F92,
+     0xFFFFFF, 0x8A8D91, 4.0 / 3},
+    {"clamshell-graphite", "Clamshell, Graphite", 0xF2F3F4, 0xD9DBDD, 0x5F6166, 0.2, 0.035, 0, 0xE3E4E6, 0x2A2A2C,
+     0xCED0D3, 0xF5F6F7, 0xD3D5D8, 0x9A9C9F, 0x45484D, 0.95, 0.45, 0.5, 0xE7E8EA, 0x5F6166, 0x8E9095, 0x5F6166,
+     0xFFFFFF, 0x8A8D91, 4.0 / 3},
+};
+static const Skin *skin_named(NSString *key) {
+    for (size_t i = 0; i < sizeof skins / sizeof *skins; i++)
+        if ([key isEqualToString:@(skins[i].key)])
+            return &skins[i];
+    return &skins[0];
+}
+/* The body inside its colored rim (none: r itself); the hinge edge has no rim. */
+static CGRect body_inner(CGRect r, const Skin *k, BOOL hingeTop) {
+    if (!k->rim)
+        return r;
+    CGFloat w = floor(k->rimWidth * r.size.width);
+    return CGRectMake(r.origin.x + w, r.origin.y + (hingeTop ? 0 : w), r.size.width - 2 * w, r.size.height - w);
+}
+/* A half of the laptop: black around its rounded outer corners, the rim, the body's gradient (and grain). */
+static void draw_body(CGContextRef g, CGRect r, const Skin *k, BOOL hingeTop) {
+    [UIColor.blackColor setFill];
+    UIRectFill(r);
+    UIRectCorner outer = hingeTop ? (UIRectCornerBottomLeft | UIRectCornerBottomRight) : (UIRectCornerTopLeft | UIRectCornerTopRight);
+    CGFloat rad = k->corner * fmin(r.size.width, r.size.height);
+    if (k->rim) {
+        [rgb(k->rim, 1) setFill];
+        [[UIBezierPath bezierPathWithRoundedRect:r byRoundingCorners:outer cornerRadii:CGSizeMake(rad, rad)] fill];
+    }
+    CGRect in = body_inner(r, k, hingeTop);
+    CGFloat ri = k->rim ? fmax(2, rad - floor(k->rimWidth * r.size.width)) : rad;
+    UIBezierPath *body = [UIBezierPath bezierPathWithRoundedRect:in byRoundingCorners:outer cornerRadii:CGSizeMake(ri, ri)];
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGFloat c[] = {lid ? 0.80 : 0.83, lid ? 0.81 : 0.84, lid ? 0.82 : 0.85, 1,
-                   lid ? 0.70 : 0.73, lid ? 0.71 : 0.74, lid ? 0.73 : 0.76, 1};
+    CGFloat c[] = {(k->top >> 16 & 255) / 255.0,    (k->top >> 8 & 255) / 255.0,    (k->top & 255) / 255.0,    1,
+                   (k->bottom >> 16 & 255) / 255.0, (k->bottom >> 8 & 255) / 255.0, (k->bottom & 255) / 255.0, 1};
     CGFloat at[] = {0, 1};
     CGGradientRef gr = CGGradientCreateWithColorComponents(cs, c, at, 2);
     CGContextSaveGState(g);
-    CGContextClipToRect(g, r);
-    CGContextDrawLinearGradient(g, gr, r.origin, CGPointMake(r.origin.x, CGRectGetMaxY(r)), 0);
-    for (CGFloat y = r.origin.y; y < CGRectGetMaxY(r); y += 1.5) {
-        CGFloat a = 0.025 + 0.02 * sin(y * 12.9898);
-        CGFloat v = y - floor(y / 3) * 3 < 1.5 ? 1 : 0;
-        CGContextSetRGBStrokeColor(g, v, v, v, a);
-        CGContextSetLineWidth(g, 0.5);
-        CGContextMoveToPoint(g, r.origin.x, y);
-        CGContextAddLineToPoint(g, CGRectGetMaxX(r), y);
-        CGContextStrokePath(g);
-    }
+    [body addClip];
+    CGContextDrawLinearGradient(g, gr, in.origin, CGPointMake(in.origin.x, CGRectGetMaxY(in)), 0);
+    if (k->grain)
+        for (CGFloat y = in.origin.y; y < CGRectGetMaxY(in); y += 1.5) {
+            CGFloat a = 0.025 + 0.02 * sin(y * 12.9898);
+            CGFloat v = y - floor(y / 3) * 3 < 1.5 ? 1 : 0;
+            CGContextSetRGBStrokeColor(g, v, v, v, a);
+            CGContextSetLineWidth(g, 0.5);
+            CGContextMoveToPoint(g, in.origin.x, y);
+            CGContextAddLineToPoint(g, CGRectGetMaxX(in), y);
+            CGContextStrokePath(g);
+        }
     CGContextRestoreGState(g);
     CGGradientRelease(gr);
     CGColorSpaceRelease(cs);
@@ -531,8 +592,17 @@ static void titanium(CGContextRef g, CGRect r, BOOL lid) {
 @property(nonatomic, readonly) CGRect screenRect;
 @property(nonatomic, strong) UIImage *badge; /* the user's image under the screen, else */
 @property(nonatomic, copy) NSString *label;  /* a line of text there; neither: the bezel alone */
+@property(nonatomic) const Skin *skin;
 @end
 @implementation PTLidView
+@synthesize skin = _skin;
+- (const Skin *)skin {
+    return _skin ? _skin : &skins[0];
+}
+- (void)setSkin:(const Skin *)skin {
+    _skin = skin;
+    [self setNeedsDisplay];
+}
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
         self.opaque = YES;
@@ -541,7 +611,7 @@ static void titanium(CGContextRef g, CGRect r, BOOL lid) {
     return self;
 }
 - (CGRect)bezelRect {
-    CGRect b = self.bounds;
+    CGRect b = body_inner(self.bounds, self.skin, NO);
     CGFloat m = fmax(6, b.size.width * 0.03);
     return CGRectInset(b, m, m);
 }
@@ -558,26 +628,33 @@ static void titanium(CGContextRef g, CGRect r, BOOL lid) {
 }
 - (CGRect)screenRect {
     CGRect a = self.screenArea;
-    CGFloat w = a.size.width, h = w / 1.5;
+    CGFloat aspect = self.skin->aspect, w = a.size.width, h = w / aspect;
     if (h > a.size.height) {
         h = a.size.height;
-        w = h * 1.5;
+        w = h * aspect;
     }
     return CGRectMake(floor(CGRectGetMidX(a) - w / 2), floor(CGRectGetMidY(a) - h / 2), floor(w), floor(h));
 }
 - (void)drawRect:(CGRect)dirty {
     (void)dirty;
     CGContextRef g = UIGraphicsGetCurrentContext();
-    titanium(g, self.bounds, YES);
-    UIBezierPath *bezel = [UIBezierPath bezierPathWithRoundedRect:self.bezelRect cornerRadius:6];
-    [rgb(0x141516, 1) setFill];
+    const Skin *k = self.skin;
+    draw_body(g, self.bounds, k, NO);
+    CGRect z = self.bezelRect;
+    UIBezierPath *bezel = [UIBezierPath bezierPathWithRoundedRect:z cornerRadius:fmax(6, k->corner * z.size.height * 0.4)];
+    [rgb(k->bezel, 1) setFill];
     [bezel fill];
-    [rgb(0x000000, 0.5) setStroke];
+    [rgb(0x000000, k->screenFrame ? 0.15 : 0.5) setStroke];
     bezel.lineWidth = 1;
     [bezel stroke];
+    if (k->screenFrame) { /* a light bezel: a dark frame right around the screen */
+        CGFloat f = fmax(3, z.size.width * 0.008);
+        [rgb(k->screenFrame, 1) setFill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectInset(self.screenRect, -f, -f) cornerRadius:f] fill];
+    }
     /* under the screen: the badge, scaled to fit the strip, or the label in thin silver letters */
-    CGRect sr = self.screenRect, z = self.bezelRect;
-    CGFloat top = CGRectGetMaxY(sr), bottom = CGRectGetMaxY(z);
+    CGRect sr = self.screenRect;
+    CGFloat top = CGRectGetMaxY(sr) + (k->screenFrame ? fmax(3, z.size.width * 0.008) : 0), bottom = CGRectGetMaxY(z);
     CGRect strip = CGRectMake(z.origin.x, top, z.size.width, bottom - top);
     if (self.badge && self.badge.size.width > 0 && self.badge.size.height > 0) {
         CGFloat h = strip.size.height * 0.62, w = h * self.badge.size.width / self.badge.size.height;
@@ -590,7 +667,7 @@ static void titanium(CGContextRef g, CGRect r, BOOL lid) {
         CGFloat size = strip.size.height * 0.42;
         NSDictionary *at = @{
             NSFontAttributeName : [UIFont systemFontOfSize:size weight:UIFontWeightLight],
-            NSForegroundColorAttributeName : rgb(0xC9CCCF, 0.85),
+            NSForegroundColorAttributeName : rgb(k->label, 0.85),
             NSKernAttributeName : @(size * 0.06)
         };
         CGSize ts = [self.label sizeWithAttributes:at];
@@ -648,6 +725,7 @@ typedef struct {
 } Key;
 
 @interface PTDeckView : UIView
+@property(nonatomic) const Skin *skin;
 @end
 @implementation PTDeckView {
     Key _k[96];
@@ -661,6 +739,15 @@ typedef struct {
     unsigned _buttons;
     double _fx, _fy, _fw;
 }
+@synthesize skin = _skin;
+- (const Skin *)skin {
+    return _skin ? _skin : &skins[0];
+}
+- (void)setSkin:(const Skin *)skin {
+    _skin = skin;
+    [self setNeedsLayout];
+    [self setNeedsDisplay];
+}
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
         self.opaque = YES;
@@ -672,7 +759,7 @@ typedef struct {
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGRect b = self.bounds;
+    CGRect b = body_inner(self.bounds, self.skin, YES);
     CGFloat W = b.size.width, H = b.size.height;
     CGFloat kw = W * 0.92, u = kw / 15;
     CGFloat rows = 0.6 + 5; /* the function row is shorter */
@@ -680,7 +767,7 @@ typedef struct {
         u = H * 0.6 / rows;
         kw = u * 15;
     }
-    CGFloat x0 = (W - kw) / 2, y0 = H * 0.06 + 4;
+    CGFloat x0 = b.origin.x + (W - kw) / 2, y0 = b.origin.y + H * 0.06 + 4;
     _keyboard = CGRectMake(x0 - u * 0.15, y0 - u * 0.15, kw + u * 0.3, u * rows + u * 0.3);
     const KeyDef *all[] = {fnrow, row1, row2, row3, row4, row5};
     _n = 0;
@@ -702,10 +789,10 @@ typedef struct {
         y += h;
     }
     /* The trackpad, small and centered, with its button below */
-    CGFloat top = CGRectGetMaxY(_keyboard) + H * 0.05, room = H * 0.95 - top;
+    CGFloat top = CGRectGetMaxY(_keyboard) + H * 0.05, room = b.origin.y + H * 0.95 - top;
     CGFloat tw = fmin(W * 0.34, room / (0.62 + 0.04 + 0.17) * 1.0), th = tw * 0.62, bh = tw * 0.17;
     CGFloat ty = top + (room - (th + tw * 0.04 + bh)) / 2;
-    _pad = CGRectMake(floor((W - tw) / 2), floor(ty), floor(tw), floor(th));
+    _pad = CGRectMake(floor(b.origin.x + (W - tw) / 2), floor(ty), floor(tw), floor(th));
     _button = CGRectMake(_pad.origin.x, floor(CGRectGetMaxY(_pad) + tw * 0.04), _pad.size.width, floor(bh));
     [self setNeedsDisplay];
 }
@@ -713,21 +800,22 @@ typedef struct {
     CGRect r = CGRectInset(k->r, u * 0.045, u * 0.045);
     UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:u * 0.08];
     BOOL lit = k->down || k->latched;
-    [rgb(lit ? 0x3E4246 : 0x1A1B1D, 0.94) setFill];
+    const Skin *sk = self.skin;
+    [rgb(lit ? sk->keyLit : sk->key_, sk->keyAlpha) setFill];
     [p fill];
     /* the translucent top: a lighter band along the upper edge */
     CGContextRef g = UIGraphicsGetCurrentContext();
     CGContextSaveGState(g);
     [p addClip];
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGFloat c[] = {1, 1, 1, lit ? 0.16 : 0.10, 1, 1, 1, 0};
+    CGFloat c[] = {1, 1, 1, lit ? sk->hiAlpha * 1.5 : sk->hiAlpha, 1, 1, 1, 0};
     CGFloat at[] = {0, 1};
     CGGradientRef gr = CGGradientCreateWithColorComponents(cs, c, at, 2);
     CGContextDrawLinearGradient(g, gr, r.origin, CGPointMake(r.origin.x, CGRectGetMidY(r)), 0);
     CGGradientRelease(gr);
     CGColorSpaceRelease(cs);
     CGContextRestoreGState(g);
-    [rgb(0x000000, 0.7) setStroke];
+    [rgb(sk->keyEdge, sk->edgeAlpha) setStroke];
     p.lineWidth = 0.75;
     [p stroke];
     if (k->latched) { /* a held modifier: a small light, as Caps Lock's */
@@ -745,7 +833,7 @@ typedef struct {
     ps.lineSpacing = 0;
     NSDictionary *at2 = @{
         NSFontAttributeName : [UIFont systemFontOfSize:size weight:UIFontWeightMedium],
-        NSForegroundColorAttributeName : rgb(0xD9DCDF, 0.92),
+        NSForegroundColorAttributeName : rgb(sk->keyText, 0.92),
         NSParagraphStyleAttributeName : ps
     };
     CGRect tr = CGRectInset(r, u * 0.12, 0);
@@ -758,32 +846,38 @@ typedef struct {
     (void)dirty;
     CGContextRef g = UIGraphicsGetCurrentContext();
     CGRect b = self.bounds;
-    titanium(g, b, NO);
-    /* the hinge: a dark band along the top edge */
+    const Skin *sk = self.skin;
+    draw_body(g, b, sk, YES);
+    /* the hinge: a band along the top edge */
+    CGRect in = body_inner(b, sk, YES);
     CGFloat hh = fmax(5, b.size.height * 0.025);
-    [rgb(0x2C2E30, 1) setFill];
-    UIRectFill(CGRectMake(0, 0, b.size.width, hh));
-    [rgb(0x6A6D70, 1) setFill];
-    UIRectFill(CGRectMake(0, hh, b.size.width, 1));
+    [rgb(sk->hinge, 1) setFill];
+    UIRectFill(CGRectMake(in.origin.x, 0, in.size.width, hh));
+    [rgb(sk->hingeLine, 1) setFill];
+    UIRectFill(CGRectMake(in.origin.x, hh, in.size.width, 1));
     /* the keyboard well */
     UIBezierPath *well = [UIBezierPath bezierPathWithRoundedRect:_keyboard cornerRadius:4];
-    [rgb(0x0C0C0D, 0.85) setFill];
+    [rgb(sk->well, 0.85) setFill];
     [well fill];
     CGFloat u = _keyboard.size.width / 15.3;
     for (int i = 0; i < _n; i++)
         [self drawKey:&_k[i] unit:u];
     /* trackpad and button, a shade darker than the deck, inset */
     UIBezierPath *pad = [UIBezierPath bezierPathWithRoundedRect:_pad cornerRadius:3];
-    [rgb(0xB4B8BB, 1) setFill];
+    [rgb(sk->pad, 1) setFill];
     [pad fill];
-    [rgb(0x7E8286, 1) setStroke];
+    [rgb(sk->padEdge, 1) setStroke];
     pad.lineWidth = 1;
     [pad stroke];
     BOOL pressed = (_buttons & 1) != 0;
     UIBezierPath *btn = [UIBezierPath bezierPathWithRoundedRect:_button cornerRadius:3];
-    [rgb(pressed ? 0x9DA1A4 : 0xBDC1C4, 1) setFill];
+    [rgb(sk->button, 1) setFill];
     [btn fill];
-    [rgb(0x7E8286, 1) setStroke];
+    if (pressed) {
+        [rgb(0x000000, 0.15) setFill];
+        [btn fill];
+    }
+    [rgb(sk->padEdge, 1) setStroke];
     btn.lineWidth = 1;
     [btn stroke];
 }
@@ -927,6 +1021,7 @@ static NSArray<UIMenuElement *> *disc_menu_items(UIViewController *vc); /* the t
 static void send_files(UIViewController *vc);
 static void shut_down(UIViewController *vc);
 static void install_tools(UIViewController *vc);
+static NSArray<UIMenuElement *> *skin_menu_items(void);
 /* The guest's screen, the toolbar (keyboard, PowerBook, menu), and on a big (near-square) screen the PowerBook look:
  * the lid above the fold, the deck below. */
 static BOOL big_screen(UIView *v) {
@@ -992,7 +1087,11 @@ static BOOL big_screen(UIView *v) {
     UIDeferredMenuElement *discItems = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^done)(NSArray<UIMenuElement *> *)) {
         done(weak ? disc_menu_items(weak) : @[]);
     }];
+    UIDeferredMenuElement *skinItems = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^done)(NSArray<UIMenuElement *> *)) {
+        done(skin_menu_items());
+    }];
     self.menuButton.menu = [UIMenu menuWithChildren:@[
+        [UIMenu menuWithTitle:@"Laptop Skin" image:[UIImage systemImageNamed:@"paintpalette"] identifier:nil options:0 children:@[ skinItems ]],
         [UIMenu menuWithTitle:@"Disc" image:[UIImage systemImageNamed:@"opticaldisc"] identifier:nil options:0 children:@[ discItems ]],
         [UIAction actionWithTitle:@"Send Files to the Machine\u2026"
                             image:[UIImage systemImageNamed:@"square.and.arrow.down.on.square"]
@@ -1224,6 +1323,17 @@ int pt_stand_window_main(PtStandWindow *w) {
 static NSString *documents(void) {
     return NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
 }
+static NSString *badges_dir(void) {
+    return [documents() stringByAppendingPathComponent:@"Badges"];
+}
+static NSArray<NSString *> *badge_names(void) {
+    NSMutableArray *r = [NSMutableArray new];
+    for (NSString *name in [[NSFileManager.defaultManager contentsOfDirectoryAtPath:badges_dir() error:nil]
+                 sortedArrayUsingSelector:@selector(localizedStandardCompare:)])
+        if ([@[ @"png", @"jpg", @"jpeg", @"heic", @"gif", @"tif", @"tiff" ] containsObject:name.pathExtension.lowercaseString])
+            [r addObject:name];
+    return r;
+}
 static NSString *machines_dir(void) {
     return [documents() stringByAppendingPathComponent:@"Machines"];
 }
@@ -1360,14 +1470,14 @@ static NSString *choice_name(NSArray<NSArray<NSString *> *> *list, NSString *key
 - (NSString *)nic {
     return self.settings[@"nic"] ?: @"rtl";
 }
-/* The lid's badge: lid-badge.png in the machine's folder, else in Documents (for every machine). */
+/* The lid's badge: a picture of Badges/ (Documents) by its file name, chosen per machine. */
 - (NSString *)badgePath {
-    for (NSString *dir in @[ self.dir, documents() ]) {
-        NSString *p = [dir stringByAppendingPathComponent:@"lid-badge.png"];
-        if ([NSFileManager.defaultManager fileExistsAtPath:p])
-            return p;
-    }
-    return nil;
+    NSString *n = self.settings[@"badge"];
+    NSString *p = n.length ? [badges_dir() stringByAppendingPathComponent:n] : nil;
+    return p && [NSFileManager.defaultManager fileExistsAtPath:p] ? p : nil;
+}
+- (const Skin *)skin {
+    return skin_named(self.settings[@"skin"]);
 }
 /* The lid's label when there is no badge: the machine's name unless set ("" for none). */
 - (NSString *)lidLabel {
@@ -2059,7 +2169,48 @@ static void install_tools(UIViewController *vc) {
     });
 }
 
+static NSArray<UIMenuElement *> *skin_menu_items(void) {
+    NSMutableArray *items = [NSMutableArray new];
+    const Skin *now = controller.lid.skin;
+    for (size_t i = 0; i < sizeof skins / sizeof *skins; i++) {
+        const Skin *k = &skins[i];
+        UIAction *x = [UIAction actionWithTitle:@(k->name)
+                                          image:nil
+                                     identifier:nil
+                                        handler:^(UIAction *a) {
+                                            (void)a;
+                                            controller.lid.skin = k;
+                                            controller.deck.skin = k;
+                                            [controller.view setNeedsLayout];
+                                            if (running) {
+                                                running.settings[@"skin"] = @(k->key);
+                                                [running save];
+                                            }
+                                        }];
+        x.state = k == now ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [items addObject:x];
+    }
+    return items;
+}
+
 /* Before machines: a disk in Documents itself becomes a machine of its own (with the NVRAM, and the disc inserted). */
+static void migrate_badges(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:badges_dir() withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *shared = [documents() stringByAppendingPathComponent:@"lid-badge.png"];
+    BOOL had = [fm moveItemAtPath:shared toPath:[badges_dir() stringByAppendingPathComponent:@"lid-badge.png"] error:nil];
+    for (PTMachine *m in [PTMachine all]) {
+        NSString *own = [m.dir stringByAppendingPathComponent:@"lid-badge.png"];
+        NSString *name = [m.name stringByAppendingString:@" badge.png"];
+        if ([fm moveItemAtPath:own toPath:[badges_dir() stringByAppendingPathComponent:name] error:nil])
+            m.settings[@"badge"] = name;
+        else if (had && !m.settings[@"badge"])
+            m.settings[@"badge"] = @"lid-badge.png";
+        else
+            continue;
+        [m save];
+    }
+}
 static void migrate(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *docs = documents();
@@ -2088,11 +2239,12 @@ static void migrate(void) {
 
 /* The guest's screen mode: on a big screen the TiBook's 1152 x 768; else the display's aspect at 768 lines, its width a
  * multiple of 64 (as the Mac window rounds it), when the engine knows such a mode; else 1024 x 768. */
-static void choose_mode(BOOL big) {
+static void choose_mode(BOOL big, CGFloat lidAspect) {
     if (getenv("PT_EDID_MODE"))
         return;
-    if (big && pt_boot_mode("1152x768")) {
-        setenv("PT_EDID_MODE", "1152x768", 1);
+    const char *lid = lidAspect > 1.4 ? "1152x768" : "1024x768"; /* the lid's screen: wide, or 4:3 */
+    if (big && pt_boot_mode(lid)) {
+        setenv("PT_EDID_MODE", lid, 1);
         return;
     }
     CGSize b = UIScreen.mainScreen.bounds.size;
@@ -2232,12 +2384,14 @@ static void launch(PTMachine *m) {
     chdir(NSTemporaryDirectory().fileSystemRepresentation); /* the Tools socket is ./.ptolemy-agent/window.PID */
     setenv("PT_AGENT_HOME", ".", 1);
     read_env([m.dir stringByAppendingPathComponent:@"ptolemy-env.txt"]);
-    choose_mode(big_screen(main_window.rootViewController.view));
+    choose_mode(big_screen(main_window.rootViewController.view), m.skin->aspect);
     controller = [PTViewController new];
     [controller loadViewIfNeeded];
     NSString *badge = m.badgePath;
     controller.lid.badge = badge ? [UIImage imageWithContentsOfFile:badge] : nil;
     controller.lid.label = m.lidLabel;
+    controller.lid.skin = m.skin;
+    controller.deck.skin = m.skin;
     [UIView transitionWithView:main_window
                       duration:0.3
                        options:UIViewAnimationOptionTransitionCrossDissolve
@@ -2271,8 +2425,8 @@ static void launch(PTMachine *m) {
     UITableViewCell *_deleteCell;
     UITextField *_lidLabel;
     UIButton *_badgeButton;
-    NSURL *_pendingBadge; /* chosen, copied in on Save */
-    BOOL _removeBadge;
+    NSString *_badge, *_skin;
+    UIButton *_skinButton;
 }
 - (instancetype)init {
     return [super initWithStyle:UITableViewStyleInsetGrouped];
@@ -2389,7 +2543,19 @@ static void launch(PTMachine *m) {
     _badgeButton = [UIButton buttonWithType:UIButtonTypeSystem];
     _badgeButton.showsMenuAsPrimaryAction = YES;
     _badgeButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentTrailing;
+    _badge = m ? m.settings[@"badge"] : nil;
+    if (_badge && ![badge_names() containsObject:_badge])
+        _badge = nil;
     [self updateBadge];
+    _skin = m ? @(m.skin->key) : @(skins[0].key);
+    NSMutableArray *skinChoices = [NSMutableArray new];
+    for (size_t i = 0; i < sizeof skins / sizeof *skins; i++)
+        [skinChoices addObject:@[ @(skins[i].key), @(skins[i].name) ]];
+    _skinButton = [self popup:skinChoices current:_skin set:^(NSString *k) {
+        PTMachineEditController *s2 = weak;
+        if (s2)
+            s2->_skin = k;
+    }];
     _deleteCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     _deleteCell.textLabel.text = @"Delete Machine…";
     _deleteCell.textLabel.textColor = UIColor.systemRedColor;
@@ -2428,59 +2594,90 @@ static void launch(PTMachine *m) {
         @"cells" : @[ [self row:@"Internet" control:_network], [self row:@"Adapter" control:_nicButton] ]
     }];
     [_sections addObject:@{
-        @"title" : @"PowerBook Lid",
-        @"footer" : @"Under the screen in the PowerBook look: your badge image, scaled to fit, or else the label (empty "
-                    @"for none). A lid-badge.png in Ptolemy's folder is every machine's badge.",
-        @"cells" : @[ [self row:@"Badge" control:_badgeButton], [self row:@"Label" control:_lidLabel] ]
+        @"title" : @"Laptop Look",
+        @"footer" : @"On the big screen, the laptop button shows the machine as a laptop in this skin. Under its screen: "
+                    @"the badge picture, scaled to fit, or else the label (empty for none). Badges are the pictures in "
+                    @"Ptolemy's Badges folder; Import adds one.",
+        @"cells" : @[
+            [self row:@"Skin" control:_skinButton], [self row:@"Badge" control:_badgeButton],
+            [self row:@"Label" control:_lidLabel]
+        ]
     }];
     if (m)
         [_sections addObject:@{@"cells" : @[ _deleteCell ]}];
 }
-- (BOOL)hasOwnBadge {
-    if (_removeBadge)
-        return NO;
-    if (_pendingBadge)
-        return YES;
-    return self.machine && [NSFileManager.defaultManager fileExistsAtPath:[self.machine.dir stringByAppendingPathComponent:@"lid-badge.png"]];
-}
 - (void)updateBadge {
-    BOOL own = self.hasOwnBadge;
-    BOOL shared = [NSFileManager.defaultManager fileExistsAtPath:[documents() stringByAppendingPathComponent:@"lid-badge.png"]];
-    [_badgeButton setTitle:own ? @"This Machine's" : shared ? @"Ptolemy Folder's" : @"None" forState:UIControlStateNormal];
+    [_badgeButton setTitle:_badge ? _badge.stringByDeletingPathExtension : @"None" forState:UIControlStateNormal];
     __weak PTMachineEditController *weak = self;
-    NSMutableArray *items = [NSMutableArray arrayWithObject:[UIAction actionWithTitle:@"Choose Image\u2026"
-                                                                                image:[UIImage systemImageNamed:@"photo"]
-                                                                           identifier:nil
-                                                                              handler:^(UIAction *a) {
-                                                                                  (void)a;
-                                                                                  [weak chooseBadge];
-                                                                              }]];
-    if (own) {
-        UIAction *remove = [UIAction actionWithTitle:@"Remove"
-                                               image:[UIImage systemImageNamed:@"trash"]
-                                          identifier:nil
-                                             handler:^(UIAction *a) {
-                                                 (void)a;
-                                                 PTMachineEditController *s2 = weak;
-                                                 if (!s2)
-                                                     return;
-                                                 s2->_pendingBadge = nil;
-                                                 s2->_removeBadge = YES;
-                                                 [s2 updateBadge];
-                                             }];
-        remove.attributes = UIMenuElementAttributesDestructive;
-        [items addObject:remove];
+    UIAction *none = [UIAction actionWithTitle:@"None"
+                                         image:nil
+                                    identifier:nil
+                                       handler:^(UIAction *a) {
+                                           (void)a;
+                                           PTMachineEditController *s2 = weak;
+                                           if (!s2)
+                                               return;
+                                           s2->_badge = nil;
+                                           [s2 updateBadge];
+                                       }];
+    none.state = _badge ? UIMenuElementStateOff : UIMenuElementStateOn;
+    NSMutableArray *items = [NSMutableArray arrayWithObject:none];
+    for (NSString *n in badge_names()) {
+        UIImage *full = [UIImage imageWithContentsOfFile:[badges_dir() stringByAppendingPathComponent:n]];
+        UIImage *thumb = [full imageByPreparingThumbnailOfSize:CGSizeMake(48, 48)];
+        UIAction *x = [UIAction actionWithTitle:n.stringByDeletingPathExtension
+                                          image:thumb
+                                     identifier:nil
+                                        handler:^(UIAction *a) {
+                                            (void)a;
+                                            PTMachineEditController *s2 = weak;
+                                            if (!s2)
+                                                return;
+                                            s2->_badge = n;
+                                            [s2 updateBadge];
+                                        }];
+        x.state = [_badge isEqualToString:n] ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [items addObject:x];
     }
+    [items addObject:[UIMenu menuWithTitle:@""
+                                     image:nil
+                                identifier:nil
+                                   options:UIMenuOptionsDisplayInline
+                                  children:@[ [UIAction actionWithTitle:@"Import Picture\u2026"
+                                                                  image:[UIImage systemImageNamed:@"photo.badge.plus"]
+                                                             identifier:nil
+                                                                handler:^(UIAction *a) {
+                                                                    (void)a;
+                                                                    [weak importBadge];
+                                                                }] ]]];
     _badgeButton.menu = [UIMenu menuWithChildren:items];
 }
-- (void)chooseBadge {
+/* A picture from Files into Badges/, under its own name (made unique), and chosen. */
+- (void)importBadge {
     __weak PTMachineEditController *weak = self;
     pick(self, @[ UTTypeImage ], NO, ^(NSArray<NSURL *> *urls) {
         PTMachineEditController *s2 = weak;
-        if (!s2 || !urls.count)
+        NSURL *u = urls.firstObject;
+        if (!s2 || !u)
             return;
-        s2->_pendingBadge = urls.firstObject;
-        s2->_removeBadge = NO;
+        NSFileManager *fm = NSFileManager.defaultManager;
+        [fm createDirectoryAtPath:badges_dir() withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *base = u.lastPathComponent.stringByDeletingPathExtension, *ext = u.pathExtension.lowercaseString;
+        if (![@[ @"png", @"jpg", @"jpeg", @"heic", @"gif", @"tif", @"tiff" ] containsObject:ext])
+            ext = @"png";
+        NSString *name = [base stringByAppendingPathExtension:ext];
+        for (int i = 2; [fm fileExistsAtPath:[badges_dir() stringByAppendingPathComponent:name]]; i++)
+            name = [[NSString stringWithFormat:@"%@ %d", base, i] stringByAppendingPathExtension:ext];
+        NSString *dest = [badges_dir() stringByAppendingPathComponent:name];
+        if ([ext isEqualToString:u.pathExtension.lowercaseString])
+            [fm moveItemAtURL:u toURL:[NSURL fileURLWithPath:dest] error:nil];
+        else { /* some other picture: as PNG */
+            UIImage *img = [UIImage imageWithContentsOfFile:u.path];
+            [UIImagePNGRepresentation(img) writeToFile:dest atomically:YES];
+            [fm removeItemAtURL:u error:nil];
+        }
+        if ([fm fileExistsAtPath:dest])
+            s2->_badge = name;
         [s2 updateBadge];
     });
 }
@@ -2627,16 +2824,11 @@ static void launch(PTMachine *m) {
         [m.settings removeObjectForKey:@"lid-label"]; /* follows the name */
     else
         m.settings[@"lid-label"] = label;
-    NSString *own = [m.dir stringByAppendingPathComponent:@"lid-badge.png"];
-    if (_removeBadge || _pendingBadge)
-        [fm removeItemAtPath:own error:nil];
-    if (_pendingBadge) { /* as PNG, whatever it was */
-        UIImage *img = [UIImage imageWithContentsOfFile:_pendingBadge.path];
-        NSData *png = img ? UIImagePNGRepresentation(img) : nil;
-        if (png)
-            [png writeToFile:own atomically:YES];
-        [fm removeItemAtURL:_pendingBadge error:nil];
-    }
+    if (_badge)
+        m.settings[@"badge"] = _badge;
+    else
+        [m.settings removeObjectForKey:@"badge"];
+    m.settings[@"skin"] = _skin;
     [m save];
     void (^done)(void) = self.done;
     [self dismissViewControllerAnimated:YES completion:done];
@@ -2952,6 +3144,7 @@ static void launch(PTMachine *m) {
     setvbuf(stderr, NULL, _IOLBF, 0);
     fprintf(stderr, "ptolemy (iOS): launched, Documents %s\n", docs.fileSystemRepresentation);
     migrate();
+    migrate_badges();
     [NSFileManager.defaultManager removeItemAtPath:send_dir() error:nil]; /* Send Files' discs of the last run */
     /* The product's environment (InstallCore.swift), less what iOS has no use for */
     setenv("PT_POINTER_V2", "1", 0);
