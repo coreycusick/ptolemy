@@ -489,9 +489,13 @@ guest load and store looks its page up in a software TLB (one per mode: real, su
 page tables, and a miss faults in a poisoned address range, where `epicycle/softmmu.c` fills the entry, emulates a
 device or a page-crossing access, or delivers the DSI. The rest of the engine - the MMU model, block linking, the jump
 cache, AltiVec on NEON, `jit_restore` for precise exceptions - is unchanged. `PT_SOFTMMU=1` turns it on in the
-stands; `sh tools/check-softmmu.sh` runs the CPU tests through it on AArch64 Linux or macOS. Next: the machine
-(`src/firmware.c`) on a plain thread instead of the HVF vCPU, then an iOS front end (UIKit, user-mode network, Metal as
-it is).
+stands; `sh tools/check-softmmu.sh` runs the CPU tests through it on AArch64 Linux or macOS.
+
+The machine runs on it too: `epicycle/nohv.c` gives `src/firmware.c` the calls it made to Hypervisor.framework
+(guest mappings and their protection for the Radeon's and the Voodoo's guarded memory, the guest's counter), and the
+CPU runs on its own thread as ordinary code. `PT_ENGINE_SOFTMMU=1 sh build.sh` (or `tools/build-optics.sh`) builds
+that engine as `build/ptolemy-engine-softmmu`; one CPU, so not the Dual G4. Next: an iOS front end (UIKit, the
+user-mode network, Metal as it is) and the JIT's code memory as a mirrored mapping.
 
 ## Building
 
