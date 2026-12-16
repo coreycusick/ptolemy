@@ -2499,6 +2499,23 @@ static NSArray<UIMenuElement *> *skin_menu_items(void) {
         x.state = k == now ? UIMenuElementStateOn : UIMenuElementStateOff;
         [items addObject:x];
     }
+    UIAction *adjust = [UIAction actionWithTitle:@"Adjust Screen\u2026"
+                                           image:[UIImage systemImageNamed:@"rectangle.dashed"]
+                                      identifier:nil
+                                         handler:^(UIAction *a) {
+                                             (void)a;
+                                             [controller beginScreenEdit];
+                                         }];
+    UIAction *reset = [UIAction actionWithTitle:@"Screen in the Bezel"
+                                          image:[UIImage systemImageNamed:@"arrow.uturn.backward"]
+                                     identifier:nil
+                                        handler:^(UIAction *a) {
+                                            (void)a;
+                                            [controller resetScreen];
+                                        }];
+    if (CGRectIsNull(controller.customScreen))
+        reset.attributes = UIMenuElementAttributesDisabled;
+    [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[ adjust, reset ]]];
     return items;
 }
 
