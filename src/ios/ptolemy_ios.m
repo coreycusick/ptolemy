@@ -522,9 +522,7 @@ static void send_relative(int dx, int dy, unsigned buttons, int wheel) {
     PtInputEvent e = {.type = PT_INPUT_RELATIVE, .buttons = buttons, .x = dx, .y = dy, .wheel = wheel};
     sink.send(sink.opaque, &e);
 }
-/* The laptop look's skins, drawn as Ptolemy's own laptop (no maker's marks): Titanium and Black. Earlier skins (White,
- * Bronze, Clamshell) are on the skins-backup branch; a machine set to one of them shows Titanium (Bronze: Black). corner
- * and rim are fractions of the half's smaller side and of its width; aspect is the lid screen's. */
+/* corner and rimWidth are fractions of the half's smaller side and width respectively. */
 typedef struct {
     const char *key, *name;
     unsigned top, bottom, rim;
@@ -535,13 +533,18 @@ typedef struct {
     CGFloat keyAlpha, hiAlpha, edgeAlpha;
     unsigned pad, padEdge, button, hinge, hingeLine, label;
     CGFloat aspect;
+    int clamshell; /* clear molded shell with a colored edge */
 } Skin;
 static const Skin skins[] = {
     {"titanium", "Titanium", 0xCED0D1, 0xB4B6B9, 0, 0.03, 0, 1, 0x141516, 0, 0x0C0C0D, 0x1A1B1D, 0x3E4246, 0x000000,
-     0xD9DCDF, 0.94, 0.10, 0.7, 0xB4B8BB, 0x7E8286, 0xBDC1C4, 0x2C2E30, 0x6A6D70, 0xC9CCCF, 1.5},
+     0xD9DCDF, 0.94, 0.10, 0.7, 0xB4B8BB, 0x7E8286, 0xBDC1C4, 0x2C2E30, 0x6A6D70, 0xC9CCCF, 1.5, 0},
     /* matte black all over: body, bezel, keys, trackpad; a 4:3 screen */
     {"black", "Black", 0x28282A, 0x161617, 0, 0.06, 0, 0, 0x0E0E0F, 0, 0x0B0B0C, 0x1C1C1E, 0x3A3A3D, 0x000000,
-     0xC8C8CC, 0.97, 0.08, 0.8, 0x1F1F21, 0x3A3A3D, 0x232325, 0x0C0C0D, 0x333336, 0x7C7C82, 4.0 / 3},
+     0xC8C8CC, 0.97, 0.08, 0.8, 0x1F1F21, 0x3A3A3D, 0x232325, 0x0C0C0D, 0x333336, 0x7C7C82, 4.0 / 3, 0},
+    /* Ice: clear blue edge, silver white shell and keys, gray pad and turquoise button. */
+    {"clamshell-ice", "Clamshell Ice", 0xF3F4EF, 0xD1D7D4, 0x167899, 0.13, 0.025, 0, 0xE4E8E3, 0x182C32,
+     0xC3CBC8, 0xF2F3ED, 0xFFFFFF, 0x939F9B, 0x4D5B59, 1, 0.42, 0.7, 0xA7B3B3, 0x718D93,
+     0x19C4DC, 0x147C99, 0x73CBD8, 0x087F9B, 4.0 / 3, 1},
 };
 static const Skin *skin_named(NSString *key) {
     if ([key isEqualToString:@"bronze"]) /* a skin of an earlier build */
@@ -558,13 +561,64 @@ static CGRect body_inner(CGRect r, const Skin *k, BOOL hingeTop) {
     CGFloat w = floor(k->rimWidth * r.size.width);
     return CGRectMake(r.origin.x + w, r.origin.y + (hingeTop ? 0 : w), r.size.width - 2 * w, r.size.height - w);
 }
+/* Paint a clipped gradient in view coordinates. */
+static void paint_gradient(CGContextRef g, UIBezierPath *path, CGPoint from, CGPoint to, const unsigned *colors,
+                           const CGFloat *stops, size_t count) {
+    CGFloat c[8 * 4];
+    if (count > 8)
+        return;
+    for (size_t i = 0; i < count; i++) {
+        c[i * 4] = (colors[i] >> 16 & 255) / 255.0;
+        c[i * 4 + 1] = (colors[i] >> 8 & 255) / 255.0;
+        c[i * 4 + 2] = (colors[i] & 255) / 255.0;
+        c[i * 4 + 3] = 1;
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGGradientRef gr = CGGradientCreateWithColorComponents(cs, c, stops, count);
+    CGContextSaveGState(g);
+    [path addClip];
+    CGContextDrawLinearGradient(g, gr, from, to, kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
+    CGContextRestoreGState(g);
+    CGGradientRelease(gr);
+    CGColorSpaceRelease(cs);
+}
+static void draw_screw(CGContextRef g, CGPoint p, CGFloat d) {
+    CGRect r = CGRectMake(p.x - d / 2, p.y - d / 2, d, d);
+    UIBezierPath *head = [UIBezierPath bezierPathWithOvalInRect:r];
+    const unsigned metal[] = {0xFCFDF8, 0xA8B4B3, 0x718582};
+    const CGFloat stops[] = {0, 0.55, 1};
+    paint_gradient(g, head, r.origin, CGPointMake(r.origin.x, CGRectGetMaxY(r)), metal, stops, 3);
+    [rgb(0x667B79, 0.7) setStroke];
+    head.lineWidth = 0.75;
+    [head stroke];
+    CGContextSetRGBStrokeColor(g, 0.35, 0.42, 0.41, 0.8);
+    CGContextSetLineWidth(g, fmax(0.6, d * 0.11));
+    CGContextMoveToPoint(g, p.x - d * 0.23, p.y + d * 0.12);
+    CGContextAddLineToPoint(g, p.x + d * 0.23, p.y - d * 0.12);
+    CGContextStrokePath(g);
+}
 /* A half of the laptop: black around its rounded outer corners, the rim, the body's gradient (and grain). */
 static void draw_body(CGContextRef g, CGRect r, const Skin *k, BOOL hingeTop) {
     [UIColor.blackColor setFill];
     UIRectFill(r);
     UIRectCorner outer = hingeTop ? (UIRectCornerBottomLeft | UIRectCornerBottomRight) : (UIRectCornerTopLeft | UIRectCornerTopRight);
     CGFloat rad = k->corner * fmin(r.size.width, r.size.height);
-    if (k->rim) {
+    if (k->clamshell) {
+        UIBezierPath *shell = [UIBezierPath bezierPathWithRoundedRect:r byRoundingCorners:outer cornerRadii:CGSizeMake(rad, rad)];
+        const unsigned glass[] = {0x183C52, 0x76B9C7, 0x2A7697, 0xA9E3E5, 0x217C9D, 0x70C6D2, 0x15516F};
+        const CGFloat stops[] = {0, 0.035, 0.18, 0.45, 0.73, 0.94, 1};
+        paint_gradient(g, shell, r.origin, CGPointMake(CGRectGetMaxX(r), CGRectGetMaxY(r)), glass, stops, 7);
+        [rgb(0x102B3D, 1) setStroke];
+        shell.lineWidth = fmax(1, r.size.width * 0.003);
+        [shell stroke];
+        CGFloat inset = fmax(2, r.size.width * 0.007);
+        CGRect glint = CGRectInset(r, inset, inset);
+        UIBezierPath *line = [UIBezierPath bezierPathWithRoundedRect:glint byRoundingCorners:outer
+                                                         cornerRadii:CGSizeMake(rad - inset, rad - inset)];
+        [rgb(0xD0F5F3, 0.75) setStroke];
+        line.lineWidth = fmax(1, r.size.width * 0.002);
+        [line stroke];
+    } else if (k->rim) {
         [rgb(k->rim, 1) setFill];
         [[UIBezierPath bezierPathWithRoundedRect:r byRoundingCorners:outer cornerRadii:CGSizeMake(rad, rad)] fill];
     }
@@ -592,13 +646,43 @@ static void draw_body(CGContextRef g, CGRect r, const Skin *k, BOOL hingeTop) {
     CGContextRestoreGState(g);
     CGGradientRelease(gr);
     CGColorSpaceRelease(cs);
+    if (k->clamshell) {
+        [rgb(0x718986, 0.55) setStroke];
+        body.lineWidth = 1;
+        [body stroke];
+    }
 }
 
-/* The lid: a titanium frame, the dark bezel, and the 15.2" wide screen (3:2) where the guest's image goes. */
+/* A small printed mark on the Ice bezel, drawn in the same coordinates as the shell. */
+static void draw_apple_mark(CGContextRef g, CGRect r, UIColor *color) {
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    [p moveToPoint:CGPointMake(0.50, 0.30)];
+    [p addCurveToPoint:CGPointMake(0.22, 0.26) controlPoint1:CGPointMake(0.40, 0.30) controlPoint2:CGPointMake(0.34, 0.21)];
+    [p addCurveToPoint:CGPointMake(0.23, 0.82) controlPoint1:CGPointMake(0.00, 0.34) controlPoint2:CGPointMake(0.07, 0.65)];
+    [p addCurveToPoint:CGPointMake(0.50, 0.91) controlPoint1:CGPointMake(0.36, 1.00) controlPoint2:CGPointMake(0.39, 0.89)];
+    [p addCurveToPoint:CGPointMake(0.79, 0.84) controlPoint1:CGPointMake(0.61, 0.90) controlPoint2:CGPointMake(0.68, 1.00)];
+    [p addCurveToPoint:CGPointMake(0.91, 0.67) controlPoint1:CGPointMake(0.85, 0.77) controlPoint2:CGPointMake(0.89, 0.72)];
+    [p addCurveToPoint:CGPointMake(0.88, 0.39) controlPoint1:CGPointMake(0.72, 0.57) controlPoint2:CGPointMake(0.74, 0.46)];
+    [p addCurveToPoint:CGPointMake(0.50, 0.30) controlPoint1:CGPointMake(0.72, 0.20) controlPoint2:CGPointMake(0.61, 0.23)];
+    [p closePath];
+    [p moveToPoint:CGPointMake(0.51, 0.23)];
+    [p addCurveToPoint:CGPointMake(0.73, 0.02) controlPoint1:CGPointMake(0.51, 0.10) controlPoint2:CGPointMake(0.63, 0.03)];
+    [p addCurveToPoint:CGPointMake(0.51, 0.23) controlPoint1:CGPointMake(0.72, 0.15) controlPoint2:CGPointMake(0.62, 0.24)];
+    [p closePath];
+    CGContextSaveGState(g);
+    CGContextTranslateCTM(g, r.origin.x, r.origin.y);
+    CGContextScaleCTM(g, r.size.width, r.size.height);
+    [color setFill];
+    [p fill];
+    CGContextRestoreGState(g);
+}
+
+/* The lid contains the guest screen and the badge or label strip. */
 @interface PTLidView : UIView
 @property(nonatomic, readonly) CGRect screenRect;
 @property(nonatomic, strong) UIImage *badge; /* the user's image under the screen, else */
 @property(nonatomic, copy) NSString *label;  /* a line of text there; neither: the bezel alone */
+@property(nonatomic) BOOL defaultLabel;
 @property(nonatomic) const Skin *skin;
 @end
 @implementation PTLidView
@@ -619,7 +703,7 @@ static void draw_body(CGContextRef g, CGRect r, const Skin *k, BOOL hingeTop) {
 }
 - (CGRect)bezelRect {
     CGRect b = body_inner(self.bounds, self.skin, NO);
-    CGFloat m = fmax(6, b.size.width * 0.03);
+    CGFloat m = fmax(4, b.size.width * (self.skin->clamshell ? 0.012 : 0.03));
     return CGRectInset(b, m, m);
 }
 /* The bezel less its border and the strip under the screen. */
@@ -627,6 +711,11 @@ static void draw_body(CGContextRef g, CGRect r, const Skin *k, BOOL hingeTop) {
     CGRect z = self.bezelRect;
     CGFloat in = fmax(4, z.size.width * 0.018);
     CGRect a = CGRectInset(z, in, in);
+    if (self.skin->clamshell) {
+        CGFloat title = z.size.height * 0.055;
+        a.origin.y += title;
+        a.size.height -= title;
+    }
     a.size.height -= self.stripHeight;
     return a;
 }
@@ -649,20 +738,37 @@ static void draw_body(CGContextRef g, CGRect r, const Skin *k, BOOL hingeTop) {
     draw_body(g, self.bounds, k, NO);
     CGRect z = self.bezelRect;
     UIBezierPath *bezel = [UIBezierPath bezierPathWithRoundedRect:z cornerRadius:fmax(6, k->corner * z.size.height * 0.4)];
-    [rgb(k->bezel, 1) setFill];
-    [bezel fill];
+    if (k->clamshell) {
+        const unsigned silver[] = {0xF3F4ED, 0xDEE4DD, 0xCBD4D0};
+        const CGFloat stops[] = {0, 0.48, 1};
+        paint_gradient(g, bezel, z.origin, CGPointMake(z.origin.x, CGRectGetMaxY(z)), silver, stops, 3);
+    } else {
+        [rgb(k->bezel, 1) setFill];
+        [bezel fill];
+    }
     [rgb(0x000000, k->screenFrame ? 0.15 : 0.5) setStroke];
     bezel.lineWidth = 1;
     [bezel stroke];
     if (k->screenFrame) { /* a light bezel: a dark frame right around the screen */
         CGFloat f = fmax(3, z.size.width * 0.008);
         [rgb(k->screenFrame, 1) setFill];
-        [[UIBezierPath bezierPathWithRoundedRect:CGRectInset(self.screenRect, -f, -f) cornerRadius:f] fill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectInset(self.screenRect, -f, -f) cornerRadius:k->clamshell ? 2 : f] fill];
     }
     /* under the screen: the badge, scaled to fit the strip, or the label in thin silver letters */
     CGRect sr = self.screenRect;
     CGFloat top = CGRectGetMaxY(sr) + (k->screenFrame ? fmax(3, z.size.width * 0.008) : 0), bottom = CGRectGetMaxY(z);
     CGRect strip = CGRectMake(z.origin.x, top, z.size.width, bottom - top);
+    if (k->clamshell) {
+        CGFloat size = z.size.height * 0.046;
+        UIFont *font = [UIFont fontWithName:@"Georgia-Bold" size:size] ?: [UIFont boldSystemFontOfSize:size];
+        NSDictionary *at = @{NSFontAttributeName : font, NSForegroundColorAttributeName : rgb(0x364644, 1)};
+        CGSize ts = [@"iBook" sizeWithAttributes:at];
+        [@"iBook" drawAtPoint:CGPointMake(floor(CGRectGetMidX(z) - ts.width / 2), floor(z.origin.y + z.size.height * 0.013))
+              withAttributes:at];
+        CGFloat d = fmax(4, z.size.width * 0.021);
+        draw_screw(g, CGPointMake(z.origin.x + d * 1.2, CGRectGetMaxY(z) - d), d);
+        draw_screw(g, CGPointMake(CGRectGetMaxX(z) - d * 1.2, CGRectGetMaxY(z) - d), d);
+    }
     if (self.badge && self.badge.size.width > 0 && self.badge.size.height > 0) {
         CGFloat h = strip.size.height * 0.62, w = h * self.badge.size.width / self.badge.size.height;
         if (w > z.size.width * 0.5) {
@@ -670,6 +776,9 @@ static void draw_body(CGContextRef g, CGRect r, const Skin *k, BOOL hingeTop) {
             h = w * self.badge.size.height / self.badge.size.width;
         }
         [self.badge drawInRect:CGRectMake(floor(CGRectGetMidX(strip) - w / 2), floor(CGRectGetMidY(strip) - h / 2), w, h)];
+    } else if (k->clamshell && self.defaultLabel) {
+        CGFloat h = strip.size.height * 0.60;
+        draw_apple_mark(g, CGRectMake(CGRectGetMidX(strip) - h / 2, CGRectGetMidY(strip) - h / 2, h, h), rgb(k->label, 1));
     } else if (self.label.length) {
         CGFloat size = strip.size.height * 0.42;
         NSDictionary *at = @{
@@ -797,17 +906,26 @@ typedef struct {
     }
     /* The trackpad, small and centered, with its button below */
     CGFloat top = CGRectGetMaxY(_keyboard) + H * 0.05, room = b.origin.y + H * 0.95 - top;
-    CGFloat tw = fmin(W * 0.34, room / (0.62 + 0.04 + 0.17) * 1.0), th = tw * 0.62, bh = tw * 0.17;
+    CGFloat padRatio = self.skin->clamshell ? 0.64 : 0.62, buttonRatio = self.skin->clamshell ? 0.20 : 0.17;
+    CGFloat tw = fmin(W * (self.skin->clamshell ? 0.25 : 0.34), room / (padRatio + 0.04 + buttonRatio));
+    CGFloat th = tw * padRatio, bh = tw * buttonRatio;
     CGFloat ty = top + (room - (th + tw * 0.04 + bh)) / 2;
     _pad = CGRectMake(floor(b.origin.x + (W - tw) / 2), floor(ty), floor(tw), floor(th));
     _button = CGRectMake(_pad.origin.x, floor(CGRectGetMaxY(_pad) + tw * 0.04), _pad.size.width, floor(bh));
+    if (self.skin->clamshell)
+        _button = CGRectInset(_button, -tw * 0.10, 0);
     [self setNeedsDisplay];
 }
 - (void)drawKey:(Key *)k unit:(CGFloat)u {
     CGRect r = CGRectInset(k->r, u * 0.045, u * 0.045);
-    UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:u * 0.08];
+    UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:u * (self.skin->clamshell ? 0.045 : 0.08)];
     BOOL lit = k->down || k->latched;
     const Skin *sk = self.skin;
+    if (sk->clamshell) {
+        UIBezierPath *shadow = [UIBezierPath bezierPathWithRoundedRect:CGRectOffset(r, 0, u * 0.035) cornerRadius:u * 0.045];
+        [rgb(0x6D7B78, 0.40) setFill];
+        [shadow fill];
+    }
     [rgb(lit ? sk->keyLit : sk->key_, sk->keyAlpha) setFill];
     [p fill];
     /* the translucent top: a lighter band along the upper edge */
@@ -835,17 +953,26 @@ typedef struct {
         return;
     BOOL word = s.length > 2 && ![s containsString:@"\n"];
     CGFloat size = k->small || word ? u * 0.2 : [s containsString:@"\n"] ? u * 0.22 : u * 0.32;
+    if (sk->clamshell)
+        size *= 0.78;
     NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
-    ps.alignment = word ? NSTextAlignmentLeft : NSTextAlignmentCenter;
+    ps.alignment = word || sk->clamshell ? NSTextAlignmentLeft : NSTextAlignmentCenter;
     ps.lineSpacing = 0;
+    UIFont *keyFont = [UIFont systemFontOfSize:size weight:sk->clamshell ? UIFontWeightRegular : UIFontWeightMedium];
+    if (sk->clamshell && word) {
+        CGFloat width = [s sizeWithAttributes:@{NSFontAttributeName : keyFont}].width;
+        CGFloat available = r.size.width - u * 0.24;
+        if (width > available && available > 0)
+            keyFont = [UIFont systemFontOfSize:size * available / width weight:UIFontWeightRegular];
+    }
     NSDictionary *at2 = @{
-        NSFontAttributeName : [UIFont systemFontOfSize:size weight:UIFontWeightMedium],
+        NSFontAttributeName : keyFont,
         NSForegroundColorAttributeName : rgb(sk->keyText, 0.92),
         NSParagraphStyleAttributeName : ps
     };
     CGRect tr = CGRectInset(r, u * 0.12, 0);
     CGSize ts = [s boundingRectWithSize:tr.size options:NSStringDrawingUsesLineFragmentOrigin attributes:at2 context:nil].size;
-    tr.origin.y = word ? CGRectGetMaxY(r) - ts.height - u * 0.08 : CGRectGetMidY(r) - ts.height / 2;
+    tr.origin.y = sk->clamshell ? r.origin.y + u * 0.045 : word ? CGRectGetMaxY(r) - ts.height - u * 0.08 : CGRectGetMidY(r) - ts.height / 2;
     tr.size.height = ts.height;
     [s drawInRect:tr withAttributes:at2];
 }
@@ -858,28 +985,56 @@ typedef struct {
     /* the hinge: a band along the top edge */
     CGRect in = body_inner(b, sk, YES);
     CGFloat hh = fmax(5, b.size.height * 0.025);
-    [rgb(sk->hinge, 1) setFill];
-    UIRectFill(CGRectMake(in.origin.x, 0, in.size.width, hh));
+    if (sk->clamshell) {
+        [rgb(0x758B89, 0.8) setFill];
+        UIRectFill(CGRectMake(in.origin.x, 0, in.size.width, fmax(1, hh * 0.15)));
+        CGRect h = CGRectMake(CGRectGetMidX(in) - in.size.width * 0.31, 0, in.size.width * 0.62, hh * 1.2);
+        const unsigned tube[] = {0x195878, 0x79CED9, 0xC0E7E3, 0x258BA9, 0x125C7E};
+        const CGFloat stops[] = {0, 0.24, 0.42, 0.75, 1};
+        UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:h cornerRadius:hh * 0.4];
+        paint_gradient(g, p, h.origin, CGPointMake(h.origin.x, CGRectGetMaxY(h)), tube, stops, 5);
+        for (int j = 1; j < 5; j++) {
+            CGFloat x = h.origin.x + h.size.width * j / 5;
+            [rgb(0x17546B, 0.85) setFill];
+            UIRectFill(CGRectMake(x, 1, fmax(1, hh * 0.10), h.size.height - 1));
+        }
+    } else {
+        [rgb(sk->hinge, 1) setFill];
+        UIRectFill(CGRectMake(in.origin.x, 0, in.size.width, hh));
+    }
     [rgb(sk->hingeLine, 1) setFill];
-    UIRectFill(CGRectMake(in.origin.x, hh, in.size.width, 1));
+    if (!sk->clamshell)
+        UIRectFill(CGRectMake(in.origin.x, hh, in.size.width, 1));
     /* the keyboard well */
     UIBezierPath *well = [UIBezierPath bezierPathWithRoundedRect:_keyboard cornerRadius:4];
-    [rgb(sk->well, 0.85) setFill];
+    [rgb(sk->well, sk->clamshell ? 0.25 : 0.85) setFill];
     [well fill];
     CGFloat u = _keyboard.size.width / 15.3;
     for (int i = 0; i < _n; i++)
         [self drawKey:&_k[i] unit:u];
     /* trackpad and button, a shade darker than the deck, inset */
     UIBezierPath *pad = [UIBezierPath bezierPathWithRoundedRect:_pad cornerRadius:3];
-    [rgb(sk->pad, 1) setFill];
-    [pad fill];
+    if (sk->clamshell) {
+        const unsigned gray[] = {0x879899, 0xB2BDBC, 0x9FAEAD};
+        const CGFloat stops[] = {0, 0.12, 1};
+        paint_gradient(g, pad, _pad.origin, CGPointMake(_pad.origin.x, CGRectGetMaxY(_pad)), gray, stops, 3);
+    } else {
+        [rgb(sk->pad, 1) setFill];
+        [pad fill];
+    }
     [rgb(sk->padEdge, 1) setStroke];
     pad.lineWidth = 1;
     [pad stroke];
     BOOL pressed = (_buttons & 1) != 0;
-    UIBezierPath *btn = [UIBezierPath bezierPathWithRoundedRect:_button cornerRadius:3];
-    [rgb(sk->button, 1) setFill];
-    [btn fill];
+    UIBezierPath *btn = [UIBezierPath bezierPathWithRoundedRect:_button cornerRadius:sk->clamshell ? _button.size.height * 0.4 : 3];
+    if (sk->clamshell) {
+        const unsigned aqua[] = {0x9CEAF0, 0x31C4DC, 0x1099BF};
+        const CGFloat stops[] = {0, 0.35, 1};
+        paint_gradient(g, btn, _button.origin, CGPointMake(_button.origin.x, CGRectGetMaxY(_button)), aqua, stops, 3);
+    } else {
+        [rgb(sk->button, 1) setFill];
+        [btn fill];
+    }
     if (pressed) {
         [rgb(0x000000, 0.15) setFill];
         [btn fill];
@@ -887,6 +1042,11 @@ typedef struct {
     [rgb(sk->padEdge, 1) setStroke];
     btn.lineWidth = 1;
     [btn stroke];
+    if (sk->clamshell) {
+        CGFloat d = fmax(4, in.size.width * 0.014), y = CGRectGetMaxY(in) - d * 1.8;
+        draw_screw(g, CGPointMake(in.origin.x + d * 1.8, y), d);
+        draw_screw(g, CGPointMake(CGRectGetMaxX(in) - d * 1.8, y), d);
+    }
 }
 - (int)keyAt:(CGPoint)p {
     for (int i = 0; i < _n; i++)
@@ -2725,6 +2885,7 @@ static void launch(PTMachine *m) {
     NSString *badge = m.badgePath;
     controller.lid.badge = badge ? [UIImage imageWithContentsOfFile:badge] : nil;
     controller.lid.label = m.lidLabel;
+    controller.lid.defaultLabel = !m.settings[@"lid-label"];
     controller.lid.skin = m.skin;
     controller.deck.skin = m.skin;
     NSString *place = m.settings[@"lid-screen"];
