@@ -6,19 +6,17 @@
 // 16 KiB granule (pt_hv_protect, as HVF's stage 2). softmmu.c finds the host page of a physical address through them;
 // an access the protection refuses goes to the board's guard (env_guard), as a stage-2 fault did, then to the devices.
 // A change of a mapping or of its protection takes its pages out of every TLB (sm_invalidate_host), from any thread.
-// The guest's clock: the host's counter (mach_absolute_time) less the pauses the board asks for (pt_hv_vtimer_shift).
+// The guest's clock: CNTVCT_EL0, the counter JIT code reads itself for mftb and mfdec (jit_cntvct), as the board does
+// (pt_hv_cntvct); a pause the board asks for (pt_hv_vtimer_shift) moves the CPU's timebase back by as much (tb_a), where
+// HVF moved the vCPU's counter.
 // One CPU: a Dual G4 (PT_CPUS=2) needs the per-thread state of softmmu.c first.
 #include "ppc.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef __APPLE__
-#include <mach/mach_time.h>
-#else
-#include <time.h>
-#endif
 
 extern uint8_t *(*sm_region_host)(CPU *c, uint32_t ra, int st, int *guarded);
+extern int jit_cntvct;
 void sm_lock(void);
 void sm_unlock(void);
 void sm_invalidate_host(const void *lo, const void *hi);
@@ -63,6 +61,7 @@ CPU *pt_hv_init(int sys) {
     }
     memset(c, 0, sizeof *c);
     cpu0 = c;
+    jit_cntvct = 1;
     sm_region_host = region_host;
     sm_attach(c);
     return c;
@@ -124,28 +123,28 @@ int pt_hv_protect(uint64_t ipa, uint64_t size, unsigned prot) {
     return ok;
 }
 
-/* The guest's counter: the host's, less the pauses (in host ticks). */
-static _Atomic uint64_t shift;
-static uint64_t host_ticks(void) {
-#ifdef __APPLE__
-    return mach_absolute_time();
-#else
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
-#endif
+/* The guest's counter: CNTVCT_EL0 itself, which JIT code reads too (EL0 may read it on macOS, iOS and Linux). Its units
+ * are mach_absolute_time's on Apple silicon, which the board's coefficients assume. */
+static uint64_t cntvct(void) {
+    uint64_t v;
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    return v;
 }
+static uint64_t cntfrq(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+    return v;
+}
+/* A pause of ns: the timebase (and with it the decrementer, read against it) skips it. On the CPU's thread, at the
+ * board's service point (guest_pause). */
 void pt_hv_vtimer_shift(uint64_t ns) {
-#ifdef __APPLE__
-    mach_timebase_info_data_t t;
-    mach_timebase_info(&t);
-    shift += (uint64_t)((unsigned __int128)ns * t.denom / t.numer);
-#else
-    shift += ns;
-#endif
+    if (!cpu0)
+        return;
+    uint64_t ticks = (uint64_t)((unsigned __int128)ns * cntfrq() / 1000000000u);
+    cpu0->tb_a -= (uint64_t)(((unsigned __int128)ticks * cpu0->tb_m) >> 32);
 }
 uint64_t pt_hv_cntvct(void) {
-    return host_ticks() - shift;
+    return cntvct();
 }
 uint32_t pt_hv_mmio_ppc(uint32_t *lr) { // development (the board's Voodoo traces): not known here
     if (lr)

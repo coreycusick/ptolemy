@@ -211,10 +211,11 @@ the lab cannot check it because Unicorn has no FR.
   out.
 - `PT_SOFTMMU` (work in progress, the `softmmu` branch): one CPU only; x24 and x25 leave the register cache for the
   lookup (7 instructions and a taken branch per access on a hit; a miss saves every register around a call, which
-  also does device accesses, through a scratch page; a vector store or dcbz to a device still faults); mftb and mfdec leave JIT code (the VM's counter path); icbi with DR=1 runs in the
-  interpreter; `stwcx.` with two CPUs
-  to a device or across a page aborts; on iOS the JIT's code memory still needs a mirrored mapping in place of
-  `pthread_jit_write_protect_np`.
+  also does device accesses through a scratch page; a vector store or dcbz to a device still faults). rfi, sc, mtmsr
+  and twi change the mode in JIT code as in the VM (x28 from `ttbr[]`, where `softmmu.c` keeps the mode's tables);
+  mftb and mfdec read CNTVCT_EL0 in JIT code on the machine (`nohv.c`); lswi and stswi go word by word through the
+  TLB. icbi with DR=1, tlbie, lswx and stswx run in the interpreter; `stwcx.` with two CPUs to a device or across a
+  page aborts; on iOS the JIT's code memory still needs a mirrored mapping in place of `pthread_jit_write_protect_np`.
 
 `PT_FP_MOVES` is a bit-preserving FP-register path for fmr/fneg/fabs/fnabs; it keeps the write-through recovery
 contract and does not extend the single-format cache. `PT_FP_DIRECTED` is a guarded native path for finite RN=1/2/3

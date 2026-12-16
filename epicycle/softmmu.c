@@ -97,6 +97,14 @@ static SmEntry *sm_table(Sm *s, CPU *c) { // the table of the current mode
         return s->real;
     return s->slot[s->cur].t[!!(c->msr & MSR_PR)];
 }
+/* The tables of the three modes for JIT code that changes the mode itself (rfi, sc, mtmsr: jit.c jump_dyn loads x28
+ * from ttbr[DR ? 1 + PR : 0], where the VM keeps its TTBR0 values), and vbase for the dispatcher's next entry. */
+static void sm_publish(Sm *s, CPU *c) {
+    c->ttbr[0] = (uint64_t)(uintptr_t)s->real;
+    c->ttbr[1] = (uint64_t)(uintptr_t)s->slot[s->cur].t[0];
+    c->ttbr[2] = (uint64_t)(uintptr_t)s->slot[s->cur].t[1];
+    c->vbase = (uint8_t *)sm_table(s, c);
+}
 static SmEntry *sm_alloc(void) { // the poison base at -8 (jit.c: ldur x24, [x28, #-8]), entries from 0
     size_t sz = 16 + (size_t)sm_n() * sizeof(SmEntry);
     uint8_t *m = mmap(0, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -134,7 +142,7 @@ static void sm_dmap(CPU *c, int flush) {
     sm_lock();
     if (flush)
         sm_flush_locked(s, c);
-    c->vbase = (uint8_t *)sm_table(s, c);
+    sm_publish(s, c);
     sm_unlock();
 }
 static void sm_dsr(CPU *c) { // SRs changed: the slot of their values, or the least recently used one cleared for them
@@ -161,7 +169,7 @@ static void sm_dsr(CPU *c) { // SRs changed: the slot of their values, or the le
     }
     s->slot[f].used = ++s->tick;
     s->cur = f;
-    c->vbase = (uint8_t *)sm_table(s, c);
+    sm_publish(s, c);
     sm_unlock();
 }
 static void drop(SmEntry *t, uint32_t pg) {
@@ -172,9 +180,10 @@ static void drop(SmEntry *t, uint32_t pg) {
 static void sm_dtlbie(CPU *c, const uint32_t *ea, int n) { // tlbie ignores the segment: its page in every segment
     Sm *s = sm_of(c);
     sm_lock();
-    if (n < 0)
+    if (n < 0) {
         sm_flush_locked(s, c);
-    else
+        sm_publish(s, c);
+    } else
         for (int i = 0; i < n; i++)
             for (uint32_t seg = 0; seg < 16; seg++)
                 for (int k = 0; k < NSLOT; k++)
@@ -533,7 +542,7 @@ void sm_attach(CPU *c) {
     jit_dmap = sm_dmap;
     jit_dsr = sm_dsr;
     jit_dtlbie = sm_dtlbie;
-    c->vbase = (uint8_t *)sm_table(s, c);
+    sm_publish(s, c);
 }
 void sm_stats(CPU *c) {
     Sm *s = sm_of(c);
