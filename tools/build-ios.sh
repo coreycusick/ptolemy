@@ -13,8 +13,8 @@ set -eu
 cd "$(dirname "$0")/.."
 SDK=${PT_IOS_SDK:-iphoneos}
 case $SDK in
-iphoneos) TARGET=arm64-apple-ios17.0 ;;
-iphonesimulator) TARGET=arm64-apple-ios17.0-simulator ;;
+iphoneos) TARGET=arm64-apple-ios18.0 ;;
+iphonesimulator) TARGET=arm64-apple-ios18.0-simulator ;;
 *) echo "PT_IOS_SDK: iphoneos or iphonesimulator" >&2; exit 2 ;;
 esac
 E=epicycle
@@ -32,7 +32,10 @@ unit() { # source [flags...]: one object, in the order given
     shift
     o="$O/$(echo "$s" | tr / _).o"
     case $s in
-    *.mm) $CXX -std=c++17 -fobjc-arc $FL "$@" -c "$s" -o "$o" ;;
+    # C++23: the iOS SDK's Metal headers bring <stdatomic.h>, which libc++'s <atomic> takes only from C++23 on.
+    # Optics' C++ sees only its own headers, as in tools/build-optics.sh.
+    $P/*.mm) $CXX -std=c++23 -fobjc-arc -O2 -g -Wall -Wno-unknown-attributes -I$P -I$P/foundation "$@" -c "$s" -o "$o" ;;
+    *.mm) $CXX -std=c++23 -fobjc-arc $FL "$@" -c "$s" -o "$o" ;;
     *.m) $CC -fobjc-arc $FL "$@" -c "$s" -o "$o" ;;
     *) $CC -std=gnu11 $FL "$@" -c "$s" -o "$o" ;;
     esac
@@ -88,7 +91,7 @@ cat > "$APP/Info.plist" <<PLIST
 	<key>CFBundleShortVersionString</key><string>1.0</string>
 	<key>CFBundleVersion</key><string>1</string>
 	<key>CFBundleSupportedPlatforms</key><array><string>$( [ "$SDK" = iphoneos ] && echo iPhoneOS || echo iPhoneSimulator )</string></array>
-	<key>MinimumOSVersion</key><string>17.0</string>
+	<key>MinimumOSVersion</key><string>18.0</string>
 	<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
 	<key>UIRequiresFullScreen</key><true/>
 	<key>UIStatusBarHidden</key><true/>
