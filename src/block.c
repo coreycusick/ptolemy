@@ -13,7 +13,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <sys/clonefile.h>
+#if __has_include(<sys/disk.h>) /* not in the iOS SDK: no raw disk devices there */
 #include <sys/disk.h>
+#endif
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -417,8 +419,14 @@ static PtBlock *open_block(const char *path, int writable, int optical, PtEvent 
     } else if (S_ISCHR(st.st_mode) && !writable) {
         uint32_t block_size;
         uint64_t count;
+#ifdef DKIOCGETBLOCKSIZE
         if (ioctl(fd, DKIOCGETBLOCKSIZE, &block_size) || ioctl(fd, DKIOCGETBLOCKCOUNT, &count))
             error = errno;
+#else
+        block_size = 0, count = 0;
+        if ((error = ENOTSUP)) /* no raw disk devices on iOS */
+            ;
+#endif
         else if (block_size < 512 || block_size > 4096 || (block_size & (block_size - 1)) || !count ||
                  count > INT64_MAX / block_size)
             error = EINVAL;

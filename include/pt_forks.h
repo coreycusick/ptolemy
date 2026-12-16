@@ -11,7 +11,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/attr.h>
+#if __has_include(<sys/paths.h>)
 #include <sys/paths.h>
+#else /* the iOS SDK */
+#define _PATH_RSRCFORKSPEC "/..namedfork/rsrc"
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #include "pt_agent.h"
