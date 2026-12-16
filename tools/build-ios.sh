@@ -108,6 +108,12 @@ cat > "$APP/Info.plist" <<PLIST
 PLIST
 ROM=${PT_IOS_ROM:-/Applications/Ptolemy.app/Contents/Resources/openbios-ppc}
 if [ -f "$ROM" ]; then cp -X "$ROM" "$APP/openbios-ppc"; else echo "warning: no firmware at $ROM (PT_IOS_ROM): the app will say so" >&2; fi
-codesign --force --sign "${PT_IOS_IDENTITY:--}" --entitlements "${PT_IOS_ENTITLEMENTS:-ios/Ptolemy.entitlements}" "$APP"
+# The Simulator runs the app as a Mac process: JIT and the large reservations need no entitlement there, and macOS
+# refuses restricted entitlements on an ad hoc signature ("Security policy issue"). The phone gets them.
+if [ "$SDK" = iphonesimulator ] && [ -z "${PT_IOS_ENTITLEMENTS:-}" ]; then
+    codesign --force --sign "${PT_IOS_IDENTITY:--}" "$APP"
+else
+    codesign --force --sign "${PT_IOS_IDENTITY:--}" --entitlements "${PT_IOS_ENTITLEMENTS:-ios/Ptolemy.entitlements}" "$APP"
+fi
 (cd "$B" && rm -rf Payload Ptolemy.ipa && mkdir Payload && cp -R Ptolemy.app Payload/ && zip -qry Ptolemy.ipa Payload && rm -rf Payload)
 echo "== $APP and $B/Ptolemy.ipa"
