@@ -1225,6 +1225,7 @@ typedef struct {
 // --- the machine's window -------------------------------------------------------------------------------------------
 static NSArray<UIMenuElement *> *disc_menu_items(UIViewController *vc); /* the toolbar's Disc menu, made when shown */
 static void send_files(UIViewController *vc);
+static void export_files(UIViewController *vc);
 static void shut_down(UIViewController *vc);
 static void install_tools(UIViewController *vc);
 static NSArray<UIMenuElement *> *skin_menu_items(void);
@@ -1323,6 +1324,14 @@ static BOOL big_screen(UIView *v) {
                               (void)a;
                               if (weak)
                                   send_files(weak);
+                          }],
+        [UIAction actionWithTitle:@"Get Files from the Machine\u2026"
+                            image:[UIImage systemImageNamed:@"square.and.arrow.up.on.square"]
+                       identifier:nil
+                          handler:^(UIAction *a) {
+                              (void)a;
+                              if (weak)
+                                  export_files(weak);
                           }],
         [UIAction actionWithTitle:@"Install Ptolemy Tools\u2026"
                             image:[UIImage systemImageNamed:@"wrench.and.screwdriver"]
@@ -1949,18 +1958,23 @@ static PTMachine *running; /* the machine this process runs */
 /* A document picker's answer, to a block. */
 @interface PTPicker : NSObject <UIDocumentPickerDelegate>
 @property(nonatomic, copy) void (^picked)(NSArray<NSURL *> *);
+@property(nonatomic, copy) void (^cancelled)(void);
 @end
 static PTPicker *current_picker;
 @implementation PTPicker
 - (void)documentPicker:(UIDocumentPickerViewController *)p didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     (void)p;
-    if (self.picked)
-        self.picked(urls);
+    void (^picked)(NSArray<NSURL *> *) = self.picked;
     current_picker = nil;
+    if (picked)
+        picked(urls);
 }
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)p {
     (void)p;
+    void (^cancelled)(void) = self.cancelled;
     current_picker = nil;
+    if (cancelled)
+        cancelled();
 }
 @end
 static void pick(UIViewController *vc, NSArray<UTType *> *types, BOOL many, void (^picked)(NSArray<NSURL *> *)) {
@@ -2206,6 +2220,8 @@ static BOOL iso_write_all(int fd, const void *b, size_t n) {
     const uint8_t *p = b;
     while (n) {
         ssize_t w = write(fd, p, n);
+        if (w < 0 && errno == EINTR)
+            continue;
         if (w <= 0)
             return NO;
         p += w;
@@ -2213,7 +2229,140 @@ static BOOL iso_write_all(int fd, const void *b, size_t n) {
     }
     return YES;
 }
-static NSString *make_files_iso(NSArray<NSURL *> *urls, NSString *out, NSString **problem) {
+/* A transfer can be stopped while the background worker is writing or waiting for the Tools socket. */
+@interface PTTransferOperation : NSObject
+@property(atomic, readonly, getter=isCancelled) BOOL cancelled;
+- (BOOL)bindSocket:(int)fd;
+- (void)unbindSocket;
+- (void)cancel;
+@end
+@implementation PTTransferOperation {
+    NSLock *_lock;
+    int _socket;
+    BOOL _cancelled;
+}
+- (instancetype)init {
+    if ((self = [super init])) {
+        _lock = [NSLock new];
+        _socket = -1;
+    }
+    return self;
+}
+- (BOOL)isCancelled {
+    [_lock lock];
+    BOOL value = _cancelled;
+    [_lock unlock];
+    return value;
+}
+- (BOOL)bindSocket:(int)fd {
+    [_lock lock];
+    BOOL ok = !_cancelled;
+    if (ok)
+        _socket = fd;
+    [_lock unlock];
+    return ok;
+}
+- (void)unbindSocket {
+    [_lock lock];
+    _socket = -1;
+    [_lock unlock];
+}
+- (void)cancel {
+    [_lock lock];
+    _cancelled = YES;
+    if (_socket >= 0)
+        shutdown(_socket, SHUT_RDWR);
+    [_lock unlock];
+}
+@end
+
+@interface PTTransferView : UIView
++ (instancetype)showIn:(UIView *)parent title:(NSString *)title operation:(PTTransferOperation *)operation;
+- (void)setPhase:(NSString *)phase;
+- (void)setDone:(uint64_t)done size:(uint64_t)size;
+@end
+@implementation PTTransferView {
+    UILabel *_detail;
+    UIProgressView *_bar;
+    UIActivityIndicatorView *_spinner;
+    UIButton *_cancel;
+    PTTransferOperation *_operation;
+}
++ (instancetype)showIn:(UIView *)parent title:(NSString *)title operation:(PTTransferOperation *)operation {
+    PTTransferView *view = [[self alloc] initWithFrame:parent.bounds];
+    view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    view.backgroundColor = [UIColor colorWithWhite:0 alpha:0.38];
+    view->_operation = operation;
+    UIView *card = [UIView new];
+    card.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    card.layer.cornerRadius = 16;
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    [view addSubview:card];
+    UILabel *heading = [UILabel new];
+    heading.text = title;
+    heading.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    heading.numberOfLines = 0;
+    view->_detail = [UILabel new];
+    view->_detail.text = @"Preparing…";
+    view->_detail.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    view->_detail.textColor = UIColor.secondaryLabelColor;
+    view->_detail.numberOfLines = 2;
+    view->_bar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    view->_bar.hidden = YES;
+    view->_spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    [view->_spinner startAnimating];
+    view->_cancel = [UIButton buttonWithType:UIButtonTypeSystem];
+    [view->_cancel setTitle:@"Cancel Transfer" forState:UIControlStateNormal];
+    [view->_cancel addTarget:view action:@selector(cancelTransfer) forControlEvents:UIControlEventTouchUpInside];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[ heading, view->_detail, view->_spinner, view->_bar, view->_cancel ]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 12;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:stack];
+    NSLayoutConstraint *width = [card.widthAnchor constraintEqualToConstant:320];
+    width.priority = UILayoutPriorityDefaultHigh;
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:view.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:view.centerYAnchor],
+        [card.widthAnchor constraintLessThanOrEqualToAnchor:view.widthAnchor constant:-40], width,
+        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20],
+        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20],
+        [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:20],
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-16],
+    ]];
+    [parent addSubview:view];
+    return view;
+}
+- (void)cancelTransfer {
+    [_operation cancel];
+    _cancel.enabled = NO;
+    _detail.text = @"Cancelling…";
+    _bar.hidden = YES;
+    _spinner.hidden = NO;
+    [_spinner startAnimating];
+}
+- (void)setPhase:(NSString *)phase {
+    if (_operation.cancelled)
+        return;
+    _detail.text = phase;
+    _bar.hidden = YES;
+    _spinner.hidden = NO;
+    [_spinner startAnimating];
+}
+- (void)setDone:(uint64_t)done size:(uint64_t)size {
+    if (_operation.cancelled || !size)
+        return;
+    _spinner.hidden = YES;
+    _bar.hidden = NO;
+    [_bar setProgress:(float)fmin(1, (double)done / size) animated:YES];
+    _detail.text = [NSString stringWithFormat:@"%@ of %@",
+                    [NSByteCountFormatter stringFromByteCount:(long long)done countStyle:NSByteCountFormatterCountStyleFile],
+                    [NSByteCountFormatter stringFromByteCount:(long long)size countStyle:NSByteCountFormatterCountStyleFile]];
+}
+@end
+
+static NSString *make_files_iso(NSArray<NSURL *> *urls, NSString *out, NSString **problem,
+                                BOOL (^progress)(uint64_t, uint64_t)) {
     PTIsoNode *root = [PTIsoNode new];
     root.dir = YES;
     root.name = @"";
@@ -2270,6 +2419,13 @@ static NSString *make_files_iso(NSArray<NSURL *> *urls, NSString *out, NSString 
                 lba += (uint32_t)((c.size + 2047) / 2048);
                 [files addObject:c];
             }
+    uint64_t bytes = 0, copied = 0;
+    for (PTIsoNode *f in files)
+        bytes += f.size;
+    if (progress && !progress(0, bytes)) {
+        *problem = @"Transfer cancelled.";
+        return nil;
+    }
     uint32_t total = lba;
     /* dates */
     time_t now = time(NULL);
@@ -2383,15 +2539,29 @@ static NSString *make_files_iso(NSArray<NSURL *> *urls, NSString *out, NSString 
         if (!ok)
             break;
         int in = open(f.src.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+        if (in < 0) {
+            ok = NO;
+            break;
+        }
         uint64_t left = f.size;
         while (ok && left) {
+            if (progress && !progress(copied, bytes)) {
+                errno = ECANCELED;
+                ok = NO;
+                break;
+            }
             ssize_t r = in >= 0 ? read(in, buf, (size_t)MIN(left, (uint64_t)(1 << 20))) : -1;
-            if (r <= 0) { /* shorter than it was: zeros */
-                memset(buf, 0, 1 << 20);
-                r = (ssize_t)MIN(left, (uint64_t)(1 << 20));
+            if (r < 0 && errno == EINTR)
+                continue;
+            if (r <= 0) {
+                if (!r)
+                    errno = EIO;
+                ok = NO;
+                break;
             }
             ok = iso_write_all(fd, buf, (size_t)r);
             left -= (uint64_t)r;
+            copied += (uint64_t)r;
         }
         if (in >= 0)
             close(in);
@@ -2403,10 +2573,13 @@ static NSString *make_files_iso(NSArray<NSURL *> *urls, NSString *out, NSString 
     free(buf);
     free(sec);
     if (close(fd) || !ok) {
-        *problem = [NSString stringWithFormat:@"Writing the disc failed: %s", strerror(errno)];
+        *problem = errno == ECANCELED ? @"Transfer cancelled."
+                                      : [NSString stringWithFormat:@"Writing the disc failed: %s", strerror(errno)];
         unlink(out.fileSystemRepresentation);
         return nil;
     }
+    if (progress)
+        progress(bytes, bytes);
     return out;
 }
 static NSString *send_dir(void) {
@@ -2422,31 +2595,42 @@ static void send_files(UIViewController *vc) {
     pick(vc, @[ UTTypeItem, UTTypeFolder ], YES, ^(NSArray<NSURL *> *urls) {
         if (!urls.count)
             return;
-        UIAlertController *wait = [UIAlertController alertControllerWithTitle:@"Preparing the files…"
-                                                                      message:nil
-                                                               preferredStyle:UIAlertControllerStyleAlert];
-        [weak presentViewController:wait animated:YES completion:nil];
+        PTTransferOperation *operation = [PTTransferOperation new];
+        PTTransferView *wait = [PTTransferView showIn:weak.view title:@"Sending Files to the Machine" operation:operation];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             [NSFileManager.defaultManager createDirectoryAtPath:send_dir() withIntermediateDirectories:YES attributes:nil error:nil];
-            NSString *out = [send_dir() stringByAppendingPathComponent:[NSString stringWithFormat:@"Files-%ld.iso", (long)time(NULL)]];
+            NSString *out = [send_dir() stringByAppendingPathComponent:[NSString stringWithFormat:@"Files-%@.iso", NSUUID.UUID.UUIDString]];
             NSString *problem = nil;
-            NSString *iso = make_files_iso(urls, out, &problem);
+            __block CFAbsoluteTime last = 0;
+            NSString *iso = make_files_iso(urls, out, &problem, ^BOOL(uint64_t done, uint64_t size) {
+                if (operation.cancelled)
+                    return NO;
+                CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+                if (now - last > 0.15 || done == size) {
+                    last = now;
+                    dispatch_async(dispatch_get_main_queue(), ^{ [wait setDone:done size:size]; });
+                }
+                return YES;
+            });
             for (NSURL *u in urls) /* the picker's copies */
                 [NSFileManager.defaultManager removeItemAtURL:u error:nil];
             dispatch_async(dispatch_get_main_queue(), ^{
-                [wait dismissViewControllerAnimated:YES
-                                         completion:^{
-                                             if (!iso) {
-                                                 tell(weak, @"The files can't be sent", problem);
-                                                 return;
-                                             }
-                                             fprintf(stderr, "ptolemy (iOS): Send Files: %s\n", iso.UTF8String);
-                                             change_disc(weak, iso, NO, ^{
-                                                 tell(weak, @"Files sent",
-                                                      @"They are on the disc “Files” on the Mac's desktop: "
-                                                      @"drag them from there to keep them, then eject the disc.");
-                                             });
-                                         }];
+                [wait removeFromSuperview];
+                if (operation.cancelled) {
+                    if (iso)
+                        [NSFileManager.defaultManager removeItemAtPath:iso error:nil];
+                    return;
+                }
+                if (!iso) {
+                    tell(weak, @"The files can't be sent", problem);
+                    return;
+                }
+                fprintf(stderr, "ptolemy (iOS): Send Files: %s\n", iso.UTF8String);
+                change_disc(weak, iso, NO, ^{
+                    tell(weak, @"Files sent",
+                         @"They are on the disc “Files” on the Mac's desktop: "
+                         @"copy them from there to keep them, then eject the disc.");
+                });
             });
         });
     });
@@ -2466,31 +2650,40 @@ static BOOL io_all(int fd, void *b, size_t n, BOOL out) {
     }
     return YES;
 }
-static int agent_request(const char *path, uint32_t op, NSData *body, unsigned seconds, NSString **output) {
+static int agent_request_with_operation(const char *path, uint32_t op, NSData *body, unsigned seconds, NSString **output,
+                                        PTTransferOperation *operation) {
     struct sockaddr_un sa = {.sun_family = AF_UNIX};
-    if (strlen(path) >= sizeof sa.sun_path)
+    if (!path || strlen(path) >= sizeof sa.sun_path)
         return -1;
     strcpy(sa.sun_path, path);
     int s = socket(AF_UNIX, SOCK_STREAM, 0), one = 1, rc = -1;
     if (s < 0)
         return -1;
+    if (operation && ![operation bindSocket:s]) {
+        close(s);
+        return -1;
+    }
     struct timeval tv = {.tv_sec = seconds + 15};
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
     uint32_t h[4] = {0, htonl(op), htonl((uint32_t)body.length), htonl(seconds)}, r[4];
     memcpy(h, "PTA1", 4);
-    if (!connect(s, (struct sockaddr *)&sa, sizeof sa) && io_all(s, h, 16, YES) &&
+    if (!connect(s, (struct sockaddr *)&sa, sizeof sa) && !operation.cancelled && io_all(s, h, 16, YES) &&
         io_all(s, (void *)body.bytes, body.length, YES) && io_all(s, r, 16, NO) && !memcmp(r, "PTA1", 4)) {
         uint32_t kind = ntohl(r[1]), n = ntohl(r[3]);
         NSMutableData *text = [NSMutableData dataWithLength:n <= 1048576 ? n : 0];
         if (n <= 1048576 && io_all(s, text.mutableBytes, n, NO)) {
             if (output)
                 *output = [[NSString alloc] initWithData:text encoding:NSUTF8StringEncoding];
-            rc = kind == 0 ? (int)ntohl(r[2]) : -1;
+            rc = (kind == 0 || ((op == 0 || op == 5) && kind == 1)) ? (int)ntohl(r[2]) : -1;
         }
     }
+    [operation unbindSocket];
     close(s);
     return rc;
+}
+static int agent_request(const char *path, uint32_t op, NSData *body, unsigned seconds, NSString **output) {
+    return agent_request_with_operation(path, op, body, seconds, output, nil);
 }
 /* The agent may not have polled yet, or a short command holds it: 3 s of tries. */
 static int agent_request_soon(const char *path, uint32_t op, NSData *body, unsigned seconds, NSString **output) {
@@ -2517,6 +2710,149 @@ static NSData *argv_body(NSArray<NSString *> *argv) {
         [body appendData:d];
     }
     return body;
+}
+
+static NSString *export_root(void) {
+    return [NSTemporaryDirectory() stringByAppendingPathComponent:@"PtolemyExports"];
+}
+/* Keep the staged file until the Files picker has copied it or the user cancels. */
+static void export_to_files(UIViewController *vc, NSString *file, NSString *directory) {
+    void (^cleanup)(void) = ^{ [NSFileManager.defaultManager removeItemAtPath:directory error:nil]; };
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
+            initForExportingURLs:@[ [NSURL fileURLWithPath:file] ] asCopy:YES];
+    current_picker = [PTPicker new];
+    current_picker.picked = ^(NSArray<NSURL *> *urls) { (void)urls; cleanup(); };
+    current_picker.cancelled = cleanup;
+    picker.delegate = current_picker;
+    [vc presentViewController:picker animated:YES completion:nil];
+}
+/* A folder is packed in the guest first. The Tools export itself accepts a regular file and preserves its forks. */
+static void export_files(UIViewController *vc) {
+    if (!config || !config->agent_socket) {
+        tell(vc, @"No machine is running", nil);
+        return;
+    }
+    NSString *socket = @(config->agent_socket);
+    UIAlertController *ask = [UIAlertController alertControllerWithTitle:@"Get Files from the Machine"
+                                                                 message:@"Enter a file or folder path in the Mac. Folders are archived first."
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+    [ask addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = @"~/Desktop/";
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.smartQuotesType = UITextSmartQuotesTypeNo;
+        field.smartDashesType = UITextSmartDashesTypeNo;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [ask addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    __weak UIViewController *weak = vc;
+    __weak UIAlertController *weakAsk = ask;
+    [ask addAction:[UIAlertAction actionWithTitle:@"Get File…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        NSString *guest = weakAsk.textFields.firstObject.text;
+        NSData *guestBytes = [guest dataUsingEncoding:NSUTF8StringEncoding];
+        if (!([guest hasPrefix:@"/"] || [guest hasPrefix:@"~/"]) || !guestBytes.length || guestBytes.length >= 1024 ||
+            [guest rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) {
+            tell(weak, @"Invalid guest path", @"Use an absolute path or a path starting with ~/.");
+            return;
+        }
+        NSString *directory = [export_root() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        NSError *error = nil;
+        if (![NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:YES
+                                                     attributes:@{NSFilePosixPermissions: @0700} error:&error]) {
+            tell(weak, @"Cannot prepare export", error.localizedDescription);
+            return;
+        }
+        PTTransferOperation *operation = [PTTransferOperation new];
+        PTTransferView *progress = [PTTransferView showIn:weak.view title:@"Getting Files from the Machine" operation:operation];
+        [progress setPhase:@"Preparing the guest file…"];
+        __block BOOL finished = NO, polling = NO;
+        NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.4 repeats:YES block:^(NSTimer *t) {
+            (void)t;
+            if (finished || polling || operation.cancelled)
+                return;
+            polling = YES;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                NSString *reply = nil;
+                int rc = agent_request(socket.UTF8String, 5, nil, 1, &reply);
+                unsigned long long done = 0, size = 0;
+                int started = 0;
+                BOOL valid = !rc && reply && sscanf(reply.UTF8String, "export %d %llu %llu", &started, &done, &size) == 3;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    polling = NO;
+                    if (!finished && valid && started)
+                        [progress setDone:done size:size];
+                });
+            });
+        }];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            /* Paths are passed as an argument. A temporary archive is removed after the transfer. */
+            static const char prepare[] =
+                "p=$1; case $p in '~/'*) p=$HOME/${p#??};; esac\n"
+                "while [ \"$p\" != / ] && [ \"${p%/}\" != \"$p\" ]; do p=${p%/}; done\n"
+                "[ \"$p\" != / ] || exit 2\n"
+                "if [ -d \"$p\" ]; then\n"
+                "t=`/usr/bin/mktemp -d /tmp/ptolemy-export.XXXXXX` || exit 3\n"
+                "trap '/bin/rm -rf \"$t\"' 0; trap 'exit 1' 1 2 15\n"
+                "name=${p##*/}; if /usr/bin/ditto -c -k --sequesterRsrc --keepParent \"$p\" \"$t/$name.zip\" 2>/dev/null; "
+                "then p=$t/$name.zip\n"
+                "else (cd \"$p/..\" && /usr/bin/tar -czf \"$t/$name.tar.gz\" \"./$name\") || exit 4; p=$t/$name.tar.gz; fi\n"
+                "[ -f \"$p\" ] || exit 2; printf 'T|%s\\n' \"$p\"; trap - 0 1 2 15\n"
+                "else [ -f \"$p\" ] || exit 2; printf 'F|%s\\n' \"$p\"; fi\n";
+            NSString *output = nil, *source = nil, *temporary = nil, *destination = nil;
+            int status = agent_request_with_operation(socket.UTF8String, 1,
+                    argv_body(@[ @"/bin/sh", @"-c", @(prepare), @"sh", guest ]), 600, &output, operation);
+            NSString *line = [[output stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet]
+                              componentsSeparatedByString:@"\n"].lastObject;
+            if (!status && ([line hasPrefix:@"F|/"] || [line hasPrefix:@"T|/"])) {
+                source = [line substringFromIndex:2];
+                if ([line hasPrefix:@"T|"]) {
+                    NSString *dir = source.stringByDeletingLastPathComponent, *name = dir.lastPathComponent;
+                    NSString *prefix = @"ptolemy-export.";
+                    if ([dir.stringByDeletingLastPathComponent isEqualToString:@"/tmp"] && [name hasPrefix:prefix] &&
+                        name.length == prefix.length + 6 &&
+                        [[name substringFromIndex:prefix.length] rangeOfCharacterFromSet:
+                         [[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"] invertedSet]].location == NSNotFound)
+                        temporary = dir;
+                }
+            } else if (!status) {
+                status = -1;
+            }
+            if (source && !operation.cancelled) {
+                NSData *dir = [directory dataUsingEncoding:NSUTF8StringEncoding];
+                NSData *src = [source dataUsingEncoding:NSUTF8StringEncoding];
+                NSMutableData *body = [NSMutableData data];
+                uint32_t n = htonl((uint32_t)dir.length);
+                [body appendBytes:&n length:4];
+                [body appendData:dir];
+                n = htonl((uint32_t)src.length);
+                [body appendBytes:&n length:4];
+                [body appendData:src];
+                output = nil;
+                status = agent_request_with_operation(socket.UTF8String, 4, body, 600, &output, operation);
+                if (!status)
+                    destination = [directory stringByAppendingPathComponent:source.lastPathComponent];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                finished = YES;
+                [timer invalidate];
+                [progress removeFromSuperview];
+                if (!operation.cancelled && destination && weak) {
+                    export_to_files(weak, destination, directory);
+                    return;
+                }
+                [NSFileManager.defaultManager removeItemAtPath:directory error:nil];
+                if (!operation.cancelled && weak) {
+                    NSString *detail = [output stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                    tell(weak, @"File was not received", detail.length ? detail :
+                         @"Check the path and that current Ptolemy Tools are running in the Mac.");
+                }
+            });
+            if (temporary) /* Only remove the directory made by the guest's mktemp. */
+                agent_request_soon(socket.UTF8String, 1, argv_body(@[ @"/bin/rm", @"-rf", temporary ]), 60, NULL);
+        });
+    }]];
+    [vc presentViewController:ask animated:YES completion:nil];
 }
 static void force_stop(void) {
     if (!config)

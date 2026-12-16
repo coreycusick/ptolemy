@@ -515,7 +515,7 @@ interpreter (the engine's `--interpreter`, which sets up no JIT code at all; muc
 use JIT, to start and wait for it; a machine's JIT switch (Edit) off always runs the interpreter. `PT_IOS_NO_JIT=1`
 makes the app take JIT as off (to try this in the Simulator). The machine's
 toolbar has the on-screen keyboard, a menu (Screen: scaling - fit, whole multiples, stretch, actual pixels - live,
-and the guest's screen size from the next start; change the disc, Send Files, Install Ptolemy Tools, Shut Down, hide
+and the guest's screen size from the next start; change the disc, Send Files, Get Files, Install Ptolemy Tools, Shut Down, hide
 the toolbar, quit; both screen settings are also on the Edit screen), and on a big,
 near-square screen
 (an open iPhone Duo) a laptop button: the machine as a PowerBook G4 Titanium held open, its 1152 x 768 screen in the
@@ -528,7 +528,10 @@ button at the front edge and a thin serif iBook wordmark; 4:3). The guest's mode
 machine's badge, a picture of Documents/Badges chosen by name in Edit (Import adds one), or else a label (the
 machine's name unless set). Clamshell Ice shows a blue Apple mark in place of the default label. Send Files puts the chosen files and folders on a CD (ISO 9660 with Joliet names, written on the
 phone) named "Files" in the drive: the desktop's Send Files needs Ptolemy Tools in the guest, which only the Mac
-installs. Mac OS X holds the drive while a disc is mounted: eject it there before changing discs. Install Ptolemy
+installs. Sending shows progress while the phone writes the disc. Get Files from the Machine asks for a Mac path
+(`~/` means the guest user's home), then saves the file through the Files picker. Folders are archived in the guest
+as ZIP or, on older systems, tar.gz. Getting files requires current Ptolemy Tools running in the guest. Transfers can
+be cancelled before completion. Mac OS X holds the drive while a disc is mounted: eject it there before changing discs. Install Ptolemy
 Tools puts the desktop's `PtolemyTools.dmg` in the drive as a disc (`tools/build-ios.sh` makes it, an HFS+/ISO hybrid,
 from `/Applications/Ptolemy.app` or `PT_IOS_TOOLS`); its `install.command` installs them for the user. Shut Down then
 asks Mac OS X through Tools, as the desktop does (the engine's Tools socket is relative, `PT_AGENT_HOME=.` in the
