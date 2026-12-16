@@ -135,6 +135,9 @@ typedef struct {
 
 static PtStandWindow *config;
 static PtInputSink sink;
+/* The guest's image in its view: 0 fit (whole multiples when that is close), 1 whole multiples only, 2 stretch to
+ * fill, 3 actual pixels (one guest pixel to one of the screen's, centered) */
+static _Atomic int scale_mode;
 
 // --- the guest's display -------------------------------------------------------------------------------------------
 /* US layout: an ASCII character of the on-screen keyboard as a USB HID usage (page 7) and whether it needs Shift. */
@@ -399,12 +402,29 @@ static void send_key(unsigned usage, int pressed) {
         return;
     CGSize ds = _view.metalLayer.drawableSize;
     Params p = {0};
-    double s = fmin(ds.width / rf.width, ds.height / rf.height);
-    if (s > 1 && s - floor(s) < 0.02 * s)
-        s = floor(s);
-    p.sx = p.sy = (float)s;
-    p.ox = (float)((ds.width - rf.width * s) / 2);
-    p.oy = (float)((ds.height - rf.height * s) / 2);
+    double s = fmin(ds.width / rf.width, ds.height / rf.height), sx, sy;
+    switch (atomic_load(&scale_mode)) {
+    case 1: /* whole multiples, when it fits at all */
+        if (s >= 1)
+            s = floor(s);
+        sx = sy = s;
+        break;
+    case 2:
+        sx = ds.width / rf.width;
+        sy = ds.height / rf.height;
+        break;
+    case 3:
+        sx = sy = 1;
+        break;
+    default:
+        if (s > 1 && s - floor(s) < 0.02 * s)
+            s = floor(s);
+        sx = sy = s;
+    }
+    p.sx = (float)sx;
+    p.sy = (float)sy;
+    p.ox = (float)floor((ds.width - rf.width * sx) / 2);
+    p.oy = (float)floor((ds.height - rf.height * sy) / 2);
     p.w = rf.width;
     p.h = rf.height;
     p.bpp = rf.bpp;
@@ -1009,6 +1029,7 @@ static void send_files(UIViewController *vc);
 static void shut_down(UIViewController *vc);
 static void install_tools(UIViewController *vc);
 static NSArray<UIMenuElement *> *skin_menu_items(void);
+static NSArray<UIMenuElement *> *screen_menu_items(UIViewController *vc);
 /* The guest's screen, the toolbar (keyboard, PowerBook, menu), and on a big (near-square) screen the PowerBook look:
  * the lid above the fold, the deck below. */
 static BOOL big_screen(UIView *v) {
@@ -1078,7 +1099,11 @@ static BOOL big_screen(UIView *v) {
     UIDeferredMenuElement *skinItems = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^done)(NSArray<UIMenuElement *> *)) {
         done(skin_menu_items());
     }];
+    UIDeferredMenuElement *screenItems = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^done)(NSArray<UIMenuElement *> *)) {
+        done(weak ? screen_menu_items(weak) : @[]);
+    }];
     self.menuButton.menu = [UIMenu menuWithChildren:@[
+        [UIMenu menuWithTitle:@"Screen" image:[UIImage systemImageNamed:@"display"] identifier:nil options:0 children:@[ screenItems ]],
         [UIMenu menuWithTitle:@"Laptop Skin" image:[UIImage systemImageNamed:@"paintpalette"] identifier:nil options:0 children:@[ skinItems ]],
         [UIMenu menuWithTitle:@"Disc" image:[UIImage systemImageNamed:@"opticaldisc"] identifier:nil options:0 children:@[ discItems ]],
         [UIAction actionWithTitle:@"Send Files to the Machine\u2026"
@@ -1417,6 +1442,22 @@ static NSArray<NSArray<NSString *> *> *cpu_choices(void) {
 static NSArray<NSArray<NSString *> *> *gpu_choices(void) {
     return @[ @[ @"9700", @"ATI Radeon 9700" ], @[ @"9000", @"ATI Radeon 9000" ], @[ @"7500", @"ATI Radeon 7500" ] ];
 }
+static NSArray<NSArray<NSString *> *> *scaling_choices(void) {
+    return @[ @[ @"fit", @"Fit" ], @[ @"integer", @"Whole Multiples" ], @[ @"stretch", @"Stretch to Fill" ],
+              @[ @"actual", @"Actual Pixels" ] ];
+}
+static int scaling_index(NSString *key) {
+    NSUInteger i = [@[ @"fit", @"integer", @"stretch", @"actual" ] indexOfObject:key ?: @"fit"];
+    return i == NSNotFound ? 0 : (int)i;
+}
+/* The guest's screen sizes (any WxH, width a multiple of 8, 640x480 up, works: pt_boot_mode.h); auto: by the screen. */
+static NSArray<NSArray<NSString *> *> *size_choices(void) {
+    NSMutableArray *r = [NSMutableArray arrayWithObject:@[ @"auto", @"Automatic" ]];
+    for (NSString *m in @[ @"800x600", @"1024x768", @"1152x768", @"1280x800", @"1280x960", @"1280x1024", @"1440x900",
+                           @"1600x1200", @"1680x1050", @"1920x1080", @"1920x1200" ])
+        [r addObject:@[ m, [m stringByReplacingOccurrencesOfString:@"x" withString:@" \u00D7 "] ]];
+    return r;
+}
 static NSArray<NSArray<NSString *> *> *nic_choices(void) {
     return @[ @[ @"rtl", @"Realtek RTL8139" ], @[ @"gmac", @"Apple GMAC" ] ];
 }
@@ -1486,6 +1527,12 @@ static NSString *choice_name(NSArray<NSArray<NSString *> *> *list, NSString *key
 }
 - (NSString *)nic {
     return self.settings[@"nic"] ?: @"rtl";
+}
+- (NSString *)screenSize {
+    return self.settings[@"screen-size"] ?: @"auto";
+}
+- (NSString *)scaling {
+    return self.settings[@"scaling"] ?: @"fit";
 }
 - (BOOL)useJIT { /* off: always the interpreter */
     id v = self.settings[@"jit"];
@@ -2192,6 +2239,56 @@ static void install_tools(UIViewController *vc) {
     });
 }
 
+/* Screen > Scaling (live) and Size (from the next start: the guest's modes are made at its start). */
+static NSArray<UIMenuElement *> *screen_menu_items(UIViewController *vc) {
+    __weak UIViewController *weak = vc;
+    NSMutableArray *scaling = [NSMutableArray new];
+    int now = atomic_load(&scale_mode);
+    NSArray *sc = scaling_choices();
+    for (NSUInteger i = 0; i < sc.count; i++) {
+        NSString *key = sc[i][0];
+        UIAction *x = [UIAction actionWithTitle:sc[i][1]
+                                          image:nil
+                                     identifier:nil
+                                        handler:^(UIAction *a) {
+                                            (void)a;
+                                            atomic_store(&scale_mode, scaling_index(key));
+                                            if (running) {
+                                                running.settings[@"scaling"] = key;
+                                                [running save];
+                                            }
+                                        }];
+        x.state = (int)i == now ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [scaling addObject:x];
+    }
+    NSMutableArray *sizes = [NSMutableArray new];
+    NSString *chosen = running ? running.screenSize : @"auto";
+    const char *shown = getenv("PT_EDID_MODE");
+    for (NSArray<NSString *> *c in size_choices()) {
+        NSString *key = c[0], *name = c[1];
+        UIAction *x = [UIAction actionWithTitle:name
+                                          image:nil
+                                     identifier:nil
+                                        handler:^(UIAction *a) {
+                                            (void)a;
+                                            if (!running)
+                                                return;
+                                            running.settings[@"screen-size"] = key;
+                                            [running save];
+                                            [(PTViewController *)weak toast:[NSString stringWithFormat:@"Screen size %@ from the next start (Shut Down, then open the machine again)",
+                                                                                                       name]
+                                                                      seconds:4];
+                                        }];
+        x.state = [chosen isEqualToString:key] ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [sizes addObject:x];
+    }
+    NSString *title = shown ? [NSString stringWithFormat:@"Size (now %@; next start)", [@(shown) stringByReplacingOccurrencesOfString:@"x" withString:@" \u00D7 "]]
+                            : @"Size (next start)";
+    return @[
+        [UIMenu menuWithTitle:@"Scaling" image:[UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right"] identifier:nil options:UIMenuOptionsDisplayInline children:scaling],
+        [UIMenu menuWithTitle:title image:[UIImage systemImageNamed:@"aspectratio"] identifier:nil options:0 children:sizes]
+    ];
+}
 static NSArray<UIMenuElement *> *skin_menu_items(void) {
     NSMutableArray *items = [NSMutableArray new];
     const Skin *now = controller.lid.skin;
@@ -2413,6 +2510,9 @@ static void launch(PTMachine *m) {
     chdir(NSTemporaryDirectory().fileSystemRepresentation); /* the Tools socket is ./.ptolemy-agent/window.PID */
     setenv("PT_AGENT_HOME", ".", 1);
     read_env([m.dir stringByAppendingPathComponent:@"ptolemy-env.txt"]);
+    if (![m.screenSize isEqualToString:@"auto"] && pt_boot_mode(m.screenSize.UTF8String))
+        setenv("PT_EDID_MODE", m.screenSize.UTF8String, 1);
+    atomic_store(&scale_mode, scaling_index(m.scaling));
     choose_mode(big_screen(main_window.rootViewController.view), m.skin->aspect);
     controller = [PTViewController new];
     [controller loadViewIfNeeded];
@@ -2449,8 +2549,8 @@ static void launch(PTMachine *m) {
     UITextField *_name;
     UISegmentedControl *_size, *_ram, *_vram;
     UISwitch *_bootCD, *_network, *_jit;
-    UIButton *_disc, *_cpuButton, *_gpuButton, *_nicButton;
-    NSString *_chosenDisc, *_cpu, *_gpu, *_nic;
+    UIButton *_disc, *_cpuButton, *_gpuButton, *_nicButton, *_sizeButton, *_scalingButton;
+    NSString *_chosenDisc, *_cpu, *_gpu, *_nic, *_screenSize, *_scaling;
     UITableViewCell *_deleteCell;
     UITextField *_lidLabel;
     UIButton *_badgeButton;
@@ -2554,6 +2654,18 @@ static void launch(PTMachine *m) {
             [s2 updateVRAM];
         }
     }];
+    _screenSize = m ? m.screenSize : @"auto";
+    _scaling = m ? m.scaling : @"fit";
+    _sizeButton = [self popup:size_choices() current:_screenSize set:^(NSString *k) {
+        PTMachineEditController *s2 = weak;
+        if (s2)
+            s2->_screenSize = k;
+    }];
+    _scalingButton = [self popup:scaling_choices() current:_scaling set:^(NSString *k) {
+        PTMachineEditController *s2 = weak;
+        if (s2)
+            s2->_scaling = k;
+    }];
     _nicButton = [self popup:nic_choices() current:_nic set:^(NSString *k) {
         PTMachineEditController *s2 = weak;
         if (s2)
@@ -2617,7 +2729,10 @@ static void launch(PTMachine *m) {
         @"title" : @"Graphics",
         @"footer" : @"The Radeon 9700 has the complete 3D path (Quartz Extreme, Core Image). Jaguar has a driver only for "
                     @"the 9000; Mac OS X 10.0 and 10.1 only for the 7500 (64 MB).",
-        @"cells" : @[ [self row:@"Card" control:_gpuButton], [self row:@"Video Memory" control:_vram] ]
+        @"cells" : @[
+            [self row:@"Card" control:_gpuButton], [self row:@"Video Memory" control:_vram],
+            [self row:@"Screen Size" control:_sizeButton], [self row:@"Scaling" control:_scalingButton]
+        ]
     }];
     [_sections addObject:@{
         @"title" : @"Network",
@@ -2853,6 +2968,8 @@ static void launch(PTMachine *m) {
     m.settings[@"network"] = @(_network.on);
     m.settings[@"nic"] = _nic;
     m.settings[@"jit"] = @(_jit.on);
+    m.settings[@"screen-size"] = _screenSize;
+    m.settings[@"scaling"] = _scaling;
     NSString *label = [_lidLabel.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] ?: @"";
     if ([label isEqualToString:m.name] || (!self.machine && !label.length))
         [m.settings removeObjectForKey:@"lid-label"]; /* follows the name */
