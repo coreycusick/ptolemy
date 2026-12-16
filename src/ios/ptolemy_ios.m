@@ -942,17 +942,27 @@ typedef struct {
         }
         y += h;
     }
-    /* The trackpad, small and centered, with its button below */
-    CGFloat top = CGRectGetMaxY(_keyboard) + H * 0.05, room = b.origin.y + H * 0.95 - top;
-    CGFloat padRatio = self.skin->clamshell ? 0.55 : 0.62, buttonRatio = self.skin->clamshell ? 0.20 : 0.17;
-    CGFloat tw = fmin(W * (self.skin->clamshell ? 0.25 : 0.34), room / (padRatio + 0.04 + buttonRatio));
-    CGFloat th = tw * padRatio, bh = tw * buttonRatio;
-    CGFloat ty = self.skin->clamshell ? CGRectGetMaxY(b) - H * 0.008 - (th + tw * 0.04 + bh)
-                                    : top + (room - (th + tw * 0.04 + bh)) / 2;
+    /* The Ice pad reaches toward the keyboard. Its separate button stays at the front edge. */
+    CGFloat top = CGRectGetMaxY(_keyboard) + H * (ice ? 0.035 : 0.05);
+    CGFloat room = b.origin.y + H * 0.95 - top;
+    CGFloat padRatio = ice ? 0.60 : 0.62, gapRatio = ice ? 0.035 : 0.04;
+    CGFloat tw, th, bh, ty;
+    if (ice) {
+        CGFloat bottom = CGRectGetMaxY(b) - H * 0.008;
+        bh = fmin(W * 0.05, H * 0.07); /* keep the button from crowding the pad in landscape */
+        tw = fmin(W * 0.32, fmax(0, bottom - top - bh) / (padRatio + gapRatio));
+        th = tw * padRatio;
+        ty = bottom - (th + tw * gapRatio + bh);
+    } else {
+        tw = fmin(W * 0.34, room / (padRatio + gapRatio + 0.17));
+        th = tw * padRatio;
+        bh = tw * 0.17;
+        ty = top + (room - (th + tw * gapRatio + bh)) / 2;
+    }
     _pad = CGRectMake(floor(b.origin.x + (W - tw) / 2), floor(ty), floor(tw), floor(th));
-    _button = CGRectMake(_pad.origin.x, floor(CGRectGetMaxY(_pad) + tw * 0.04), _pad.size.width, floor(bh));
-    if (self.skin->clamshell)
-        _button = CGRectInset(_button, -tw * 0.10, 0);
+    _button = CGRectMake(_pad.origin.x, floor(CGRectGetMaxY(_pad) + tw * gapRatio), _pad.size.width, floor(bh));
+    if (ice)
+        _button = CGRectInset(_button, -tw * 0.05, 0);
     [self setNeedsDisplay];
 }
 - (void)drawKey:(Key *)k unit:(CGFloat)u {
