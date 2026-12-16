@@ -550,7 +550,8 @@ void sm_stats(CPU *c) {
         return;
     fprintf(stderr,
             "softmmu: %u entries per table; fills %lu (by the stub %lu), devices by the stub %lu, emulated %lu, guarded %lu, "
-            "DSI %lu, flushes %lu; SR configurations reused %lu, new %lu\n",
-            sm_n(), s->fill, s->stub, s->dev, s->emul, s->guard, s->dsi, s->flush, s->slot_hit, s->slot_miss);
+            "DSI %lu, flushes %lu; SR configurations reused %lu, new %lu; at pc %08x msr %08x (the last exit's)\n",
+            sm_n(), s->fill, s->stub, s->dev, s->emul, s->guard, s->dsi, s->flush, s->slot_hit, s->slot_miss, c->pc,
+            c->msr);
     s->fill = s->stub = s->dev = s->emul = s->guard = s->dsi = s->slot_hit = s->slot_miss = 0;
 }

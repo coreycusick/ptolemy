@@ -61,7 +61,8 @@ CPU *pt_hv_init(int sys) {
     }
     memset(c, 0, sizeof *c);
     cpu0 = c;
-    jit_cntvct = 1;
+    const char *v = getenv("PT_SM_CNTVCT"); // =0: mftb and mfdec leave JIT code for the board (A/B)
+    jit_cntvct = !v || atoi(v) != 0;
     sm_region_host = region_host;
     sm_attach(c);
     return c;
