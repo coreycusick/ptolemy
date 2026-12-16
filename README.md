@@ -523,8 +523,8 @@ lid above the fold and a multi-touch keyboard (a tapped modifier holds for the n
 on the deck below. Adjust Screen (in the Screen and Laptop Skin menus) moves and resizes the screen anywhere over the skin (drag;
 a corner or a pinch resizes, keeping the image's shape), kept per machine; Screen in the Bezel puts it back. The
 laptop has skins, per machine (Edit) or live (the toolbar): Titanium (a 3:2 screen), Black (all matte black, black
-keyboard; 4:3), and Clamshell Ice (a clear blue rim, silver white shell and keyboard, gray trackpad and turquoise
-button; 4:3). The guest's mode on the big screen follows the lid (1152 x 768 or 1024 x 768). Under the lid's screen goes the
+keyboard; 4:3), and Clamshell Ice (a clear blue rim, tapered silver white shell, white keyboard and trackpad, a turquoise
+button at the front edge and a thin serif iBook wordmark; 4:3). The guest's mode on the big screen follows the lid (1152 x 768 or 1024 x 768). Under the lid's screen goes the
 machine's badge, a picture of Documents/Badges chosen by name in Edit (Import adds one), or else a label (the
 machine's name unless set). Clamshell Ice shows a blue Apple mark in place of the default label. Send Files puts the chosen files and folders on a CD (ISO 9660 with Joliet names, written on the
 phone) named "Files" in the drive: the desktop's Send Files needs Ptolemy Tools in the guest, which only the Mac
