@@ -24,6 +24,21 @@
 >
 > Build it with `sh build.sh --ios` and install the `.ipa` with SideStore or AltStore; [the details](#ios).
 
+<table>
+<tr>
+<td align="center"><img src="assets/ios/library.jpg" alt="The library of machines, with the JIT status" width="200"><br><sub>The library</sub></td>
+<td align="center"><img src="assets/ios/edit-machine.jpg" alt="A machine's Edit screen: disc, processor, JIT, memory, graphics" width="200"><br><sub>Edit: disc, processor, memory, graphics</sub></td>
+<td align="center"><img src="assets/ios/edit-laptop-look.jpg" alt="Edit: screen size and scaling, network, laptop look" width="200"><br><sub>Edit: screen, network, laptop look</sub></td>
+<td align="center"><img src="assets/ios/machine-screen.jpg" alt="A machine starting, with the toolbar" width="200"><br><sub>A machine, with the toolbar</sub></td>
+</tr>
+<tr>
+<td align="center"><img src="assets/ios/laptop-titanium.jpg" alt="Laptop mode on the iPhone Duo, Titanium skin" width="200"><br><sub>Laptop mode: Titanium</sub></td>
+<td align="center"><img src="assets/ios/laptop-black.jpg" alt="Laptop mode, Black skin, Mac OS X starting" width="200"><br><sub>Laptop mode: Black</sub></td>
+<td align="center"><img src="assets/ios/laptop-clamshell.jpg" alt="Laptop mode, Clamshell skin" width="200"><br><sub>Laptop mode: Clamshell</sub></td>
+<td align="center"><img src="assets/ios/toolbar-menu.jpg" alt="The machine's menu: Screen, Laptop Skin, Disc, Send and Get Files, Tools, Shut Down" width="200"><br><sub>The machine's menu</sub></td>
+</tr>
+</table>
+
 [docs/open_letter.md](docs/open_letter.md): An Open Letter on the Use of AI in the Project
 
 Ptolemy is a PowerPC Mac emulator for Apple silicon. It runs Mac OS 9.2.2 and Mac OS X from 10.0 to Leopard
