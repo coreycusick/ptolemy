@@ -23,6 +23,10 @@
 >   (from a disc the app carries), Get Files brings them back to Files and Shut Down asks Mac OS X to shut down.
 >
 > Build it with `sh build.sh --ios` and install the `.ipa` with SideStore or AltStore; [the details](#ios).
+>
+> **JIT with StikDebug (iOS 26+ TXM phones):** StikDebug must run the script `universal.js` for Ptolemy. In
+> StikDebug's app list, touch and hold Ptolemy, tap **Assign Script** and choose **universal.js**; then Enable JIT
+> for Ptolemy as usual. (Starting a machine from Ptolemy itself asks StikDebug for the script on its own.)
 
 <table>
 <tr>
@@ -580,7 +584,9 @@ machine's `ptolemy-args.txt` its arguments; the run's output is `session.log` in
 machine per launch or restarting in place (a guest restart ends the run; open the app again).
 
 On a phone, JIT comes from a debugger: install the `.ipa` with a sideloading tool that signs it with your own
-account (SideStore, AltStore), then enable JIT for it with StikDebug; the app waits ("Waiting for JIT") until a
+account (SideStore, AltStore), then enable JIT for it with StikDebug. On an iOS 26+ phone with TXM, set the script
+first: in StikDebug's app list, touch and hold Ptolemy, tap Assign Script and choose `universal.js` (StikDebug runs
+a script by itself only for apps on its own list, and Ptolemy isn't on it); the app waits ("Waiting for JIT") until a
 debugger has attached (on a TXM phone: is still attached, running `universal.js`; StikDebug attaching without its
 script is shown as such in the library, as the request to an absent debugger would kill the app). StikDebug runs a
 script only for apps it knows by name or that are assigned one, so the library's JIT row (and the start warning) asks
