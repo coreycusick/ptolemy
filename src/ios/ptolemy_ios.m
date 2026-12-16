@@ -487,7 +487,7 @@ static void send_key(unsigned usage, int pressed) {
 @end
 @implementation PTViewController
 - (void)loadView {
-    self.metalView = [[PTMetalView alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    self.metalView = [[PTMetalView alloc] initWithFrame:CGRectZero];
     self.view = self.metalView;
     self.status = [UILabel new];
     self.status.textColor = UIColor.lightGrayColor;
@@ -658,16 +658,19 @@ static void *engine(void *arg) {
     return NULL;
 }
 
+/* The app: the engine's environment and the log at launch; the window and the machine with the scene (iOS 27 stops an
+ * app without the scene lifecycle). One scene, one machine. */
 @interface PTAppDelegate : UIResponder <UIApplicationDelegate>
-@property(nonatomic, strong) UIWindow *window;
 @end
 @implementation PTAppDelegate
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)options {
     (void)app;
     (void)options;
     NSString *docs = documents();
+    [NSFileManager.defaultManager createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil];
     freopen([docs stringByAppendingPathComponent:@"session.log"].fileSystemRepresentation, "w", stderr);
     setvbuf(stderr, NULL, _IOLBF, 0);
+    fprintf(stderr, "ptolemy (iOS): launched, Documents %s\n", docs.fileSystemRepresentation);
     /* The product's environment (InstallCore.swift), less what iOS has no use for */
     setenv("PT_POINTER_V2", "1", 0);
     setenv("PT_R1_UX", "1", 0);
@@ -686,10 +689,35 @@ static void *engine(void *arg) {
                                          error:nil];
     [AVAudioSession.sharedInstance setActive:YES error:nil];
     UIApplication.sharedApplication.idleTimerDisabled = YES;
-    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    return YES;
+}
+- (UISceneConfiguration *)application:(UIApplication *)app
+        configurationForConnectingSceneSession:(UISceneSession *)session
+                                       options:(UISceneConnectionOptions *)options {
+    (void)app;
+    (void)options;
+    UISceneConfiguration *c = [[UISceneConfiguration alloc] initWithName:@"Default" sessionRole:session.role];
+    c.delegateClass = NSClassFromString(@"PTSceneDelegate");
+    return c;
+}
+@end
+
+@interface PTSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property(nonatomic, strong) UIWindow *window;
+@end
+@implementation PTSceneDelegate
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+    (void)session;
+    (void)options;
+    if (![scene isKindOfClass:[UIWindowScene class]])
+        return;
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     controller = [PTViewController new];
     self.window.rootViewController = controller;
     [self.window makeKeyAndVisible];
+    static int started;
+    if (started++)
+        return; /* one machine per process */
     pthread_t t;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -697,7 +725,6 @@ static void *engine(void *arg) {
     pthread_create(&t, &attr, engine, NULL);
     pthread_attr_destroy(&attr);
     pthread_detach(t);
-    return YES;
 }
 @end
 
