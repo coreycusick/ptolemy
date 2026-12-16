@@ -594,7 +594,7 @@ it itself: `stikdebug://enable-jit?bundle-id=<the installed ID>&script-name=univ
 while JIT is off sends that request at once and starts the machine when JIT comes (within 5 minutes); the warning
 with the interpreter shows only if StikDebug can't be opened. Opened from StikDebug's own Enable JIT (no script:
 Ptolemy isn't on its list), Ptolemy finds it let go without universal.js and asks again itself, once a minute at most. Touch on the guest's screen is a touchscreen or a
-trackpad (per machine, Edit or the Screen menu): as a trackpad one finger moves the pointer, a tap clicks, a tap and
+trackpad (per machine: the toolbar's hand button switches, as do the Screen menu and Edit): as a trackpad one finger moves the pointer, a tap clicks, a tap and
 drag drags, two fingers tap a right click; two fingers drag to scroll in both. On iOS 26 with TXM (A15-class phones and later) a debugged app still may not make its own
 pages executable (mprotect may even answer RX, and the kernel kill the process when the code runs), so on a TXM
 phone (StikDebug's rule: iOS 26 on iPhone15,2 and later, iOS 27 everywhere; `PT_JIT_TXM=0/1` decides instead)

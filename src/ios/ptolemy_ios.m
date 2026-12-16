@@ -1350,12 +1350,14 @@ static BOOL big_screen(UIView *v) {
 @property(nonatomic, strong) PTDeckView *deck;
 @property(nonatomic, strong) UIVisualEffectView *bar;
 @property(nonatomic, strong) UIStackView *barStack;
-@property(nonatomic, strong) UIButton *keyboardButton, *bookButton, *menuButton;
+@property(nonatomic, strong) UIButton *keyboardButton, *bookButton, *menuButton, *touchButton;
+@property(nonatomic, copy) void (^touchChanged)(int mode); /* the toolbar's touch button: the machine keeps it */
 @property(nonatomic) BOOL bookMode;
 @property(nonatomic) CGRect customScreen; /* laptop mode: the screen where the user put it, as fractions of the
                                              view; CGRectNull: in the lid's bezel */
 @property(nonatomic, copy) void (^screenChanged)(CGRect fractions); /* Done in Adjust Screen (CGRectNull: reset) */
 - (void)toast:(NSString *)text seconds:(double)seconds;
+- (void)updateTouchButton;
 - (void)beginScreenEdit;
 - (void)resetScreen;
 @end
@@ -1402,6 +1404,8 @@ static BOOL big_screen(UIView *v) {
     ]];
     /* The toolbar */
     self.keyboardButton = [self barButton:@"keyboard" action:@selector(toggleKeyboard)];
+    self.touchButton = [self barButton:@"hand.point.up.left" action:@selector(toggleTouch)];
+    self.touchButton.accessibilityLabel = @"Touchscreen or Trackpad";
     self.bookButton = [self barButton:@"laptopcomputer" action:@selector(toggleBook)];
     self.menuButton = [self barButton:@"ellipsis.circle" action:nil];
     self.menuButton.showsMenuAsPrimaryAction = YES;
@@ -1469,7 +1473,7 @@ static BOOL big_screen(UIView *v) {
     self.bar = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
     self.bar.layer.cornerRadius = 12;
     self.bar.clipsToBounds = YES;
-    self.barStack = [[UIStackView alloc] initWithArrangedSubviews:@[ self.keyboardButton, self.bookButton, self.menuButton ]];
+    self.barStack = [[UIStackView alloc] initWithArrangedSubviews:@[ self.keyboardButton, self.touchButton, self.bookButton, self.menuButton ]];
     self.barStack.spacing = 2;
     self.barStack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.bar.contentView addSubview:self.barStack];
@@ -1507,6 +1511,7 @@ static BOOL big_screen(UIView *v) {
     BOOL big = big_screen(self.view), book = self.bookMode && big && b.size.height > b.size.width;
     self.bookButton.hidden = !big;
     self.keyboardButton.hidden = book; /* the deck has its keyboard */
+    [self updateTouchButton];
     self.lid.hidden = self.deck.hidden = !book;
     UIEdgeInsets safe = self.view.safeAreaInsets;
     if (book) {
@@ -1678,6 +1683,24 @@ static BOOL big_screen(UIView *v) {
         self.screenChanged(self.customScreen);
     [self.view setNeedsLayout];
     [self.metalView becomeFirstResponder];
+}
+/* Touchscreen <-> trackpad; the icon shows which: a hand (touchscreen), a trackpad with a hand (trackpad). */
+- (void)updateTouchButton {
+    BOOL pad = atomic_load(&pointer_mode) == 1;
+    UIImageSymbolConfiguration *c = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightMedium];
+    [self.touchButton setImage:[UIImage systemImageNamed:pad ? @"rectangle.and.hand.point.up.left" : @"hand.point.up.left"
+                                       withConfiguration:c]
+                      forState:UIControlStateNormal];
+}
+- (void)toggleTouch {
+    int mode = atomic_load(&pointer_mode) == 1 ? 0 : 1;
+    atomic_store(&pointer_mode, mode);
+    [self updateTouchButton];
+    [self toast:mode ? @"Trackpad: drag to move the pointer, tap to click, tap and drag to drag"
+                     : @"Touchscreen: the pointer goes where you touch"
+        seconds:2.5];
+    if (self.touchChanged)
+        self.touchChanged(mode);
 }
 - (void)toggleKeyboard {
     [self.metalView keyboard:nil];
@@ -3128,6 +3151,7 @@ static NSArray<UIMenuElement *> *screen_menu_items(UIViewController *vc) {
                                         handler:^(UIAction *a) {
                                             (void)a;
                                             atomic_store(&pointer_mode, (int)i);
+                                            [controller updateTouchButton];
                                             if (running) {
                                                 running.settings[@"touch"] = key;
                                                 [running save];
@@ -3448,6 +3472,10 @@ static void launch(PTMachine *m) {
         if (f.size.width > 0.05 && f.size.height > 0.05)
             controller.customScreen = f;
     }
+    controller.touchChanged = ^(int mode) {
+        m.settings[@"touch"] = mode ? @"trackpad" : @"touchscreen";
+        [m save];
+    };
     controller.screenChanged = ^(CGRect f) {
         if (CGRectIsNull(f))
             [m.settings removeObjectForKey:@"lid-screen"];
