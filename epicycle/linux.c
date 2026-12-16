@@ -242,7 +242,9 @@ void sys_dump(CPU *c) {
 
 #ifndef PT_HVF
 #include <signal.h>
-#include <ucontext.h>
+static unsigned long n_fill, n_dsi;
+#ifdef __linux__
+#include <ucontext.h> /* the EA windows (memfd, SIGSEGV); on Darwin the stand runs bare metal with PT_SOFTMMU only */
 #include <asm/sigcontext.h>
 #include <string.h>
 // Bare metal in the stand: RAM is a memfd. With DR=1 JIT code accesses data through an EA window (one each for PR=0
@@ -250,7 +252,6 @@ void sys_dump(CPU *c) {
 static int ramfd;
 static uint8_t *win[2];
 static CPU *cpu0;
-static unsigned long n_fill, n_dsi;
 static void win_reset(int w) {
     if (mmap(win[w], 1ull << 32, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) ==
         MAP_FAILED) {
@@ -365,6 +366,8 @@ static void sys_mem(CPU *c) {
     sigaction(SIGSEGV, &sa, 0);
 }
 
+#endif /* __linux__ */
+
 /* Standalone runner on Linux (CPU tests without HVF): loads a test program and runs it with the JIT or the
  * interpreter. */
 int main(int argc, char **argv) {
@@ -381,13 +384,36 @@ int main(int argc, char **argv) {
     }
     static CPU cpu;
     CPU *c = &cpu;
+    int softmmu = env_on("PT_SOFTMMU"); // the software TLB (softmmu.c) in place of host mappings, for the JIT
+#ifdef PT_HVF
+    softmmu = 0;
+#endif
     // The guest maps one-to-one onto the host's low 4 GiB (base 0) if that is free; otherwise anywhere, with a base.
-    void *lo = env_on("PT_NOZB") || sys
+#ifdef __linux__
+    void *lo = env_on("PT_NOZB") || sys || softmmu
                        ? MAP_FAILED
                        : mmap((void *)0x10000, (1ull << 32) - 0x10000, PROT_NONE,
                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (sys)
+#else
+    void *lo = MAP_FAILED; // Darwin: no guest at address 0; JIT code needs PT_SOFTMMU
+    if (!interp && !softmmu) {
+        fprintf(stderr, "%s: on this host the JIT runs with PT_SOFTMMU=1 only (or -i)\n", argv[0]);
+        return 2;
+    }
+#endif
+    if (sys && softmmu) {
+        c->mem = mmap(0, 1ull << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (c->mem == MAP_FAILED) {
+            perror("4G");
+            return 1;
+        }
+    } else if (sys) {
+#ifdef __linux__
         sys_mem(c);
+#else
+        c->mem = mmap(0, 1ull << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+#endif
+    }
     else if (lo == (void *)0x10000)
         c->mem = NULL;
     else {
@@ -399,11 +425,14 @@ int main(int argc, char **argv) {
     }
     if (sys) {
         sys_prepare(c, argv[ai]);
-        mprotect(c->mem + HOLE, HOLESZ, PROT_NONE);
+        if (!softmmu)
+            mprotect(c->mem + HOLE, HOLESZ, PROT_NONE);
         sys_ticker(c);
-    } // the device goes through the trap
+    } // the device goes through the trap (softmmu: through the TLB's device path, HOLE has no region)
     else
         guest_prepare(c, argc - ai, argv + ai);
+    if (softmmu && !interp)
+        sm_attach(c);
     if (interp) {
         extern int fp_fr_on;
         fp_fr_on = !getenv("PT_FP_FR") || atoi(getenv("PT_FP_FR")); /* as jit.c's init */
@@ -412,6 +441,8 @@ int main(int argc, char **argv) {
     } else
         jit_run(c);
     sys_dump(c);
+    if (softmmu && env_on("PT_STATS"))
+        sm_stats(c);
     if (env_on("PT_STATS"))
         fprintf(stderr,
                 "ptolemy: %llu interpreter instructions; JIT with DR=1: mapped pages %lu, DSI %lu; JIT device accesses %lu\n",

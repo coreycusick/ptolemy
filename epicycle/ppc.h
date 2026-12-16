@@ -392,6 +392,8 @@ void jit_restore_vr(CPU *c, uint64_t pc, void (*get)(void *ctx, unsigned n, uint
                     void *ctx); // after jit_restore: VRs a block keeps in NEON registers
 uint32_t jit_mem_ea(uint32_t in, const uint64_t *x, int *n, int *st); // a JIT-code guest access: EA, size, store
 extern void *jit_fault_exit; // Linux: where the thread resumes after a DSI from JIT code
+void sm_attach(CPU *c); // softmmu.c: the software TLB for JIT code (PT_SOFTMMU), before jit_run
+void sm_stats(CPU *c);
 extern unsigned long jit_mmio_n; // device accesses from JIT code (for the PT_CHECK comparison)
 enum {
     JIT_FAULT = 5

@@ -481,6 +481,18 @@ Don’t drag Mac OS 9 files onto Ptolemy’s window: that copy loses their resou
 
 1.0: what beta 6 left open, and polish. A multi-processor Power Mac G5 in 1.1.
 
+## Without a hypervisor: the software MMU (`softmmu` branch)
+
+This branch is the start of a port to hosts that have no Hypervisor.framework and no 4 KiB pages, an iPhone first
+among them. Epicycle keeps translating PowerPC to ARM64, but its translated code runs as an ordinary process: every
+guest load and store looks its page up in a software TLB (one per mode: real, supervisor, user) instead of the vCPU's
+page tables, and a miss faults in a poisoned address range, where `epicycle/softmmu.c` fills the entry, emulates a
+device or a page-crossing access, or delivers the DSI. The rest of the engine - the MMU model, block linking, the jump
+cache, AltiVec on NEON, `jit_restore` for precise exceptions - is unchanged. `PT_SOFTMMU=1` turns it on in the
+stands; `sh tools/check-softmmu.sh` runs the CPU tests through it on AArch64 Linux or macOS. Next: the machine
+(`src/firmware.c`) on a plain thread instead of the HVF vCPU, then an iOS front end (UIKit, user-mode network, Metal as
+it is).
+
 ## Building
 
 You need the Xcode command line tools and Python 3.

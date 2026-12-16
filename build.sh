@@ -52,6 +52,7 @@ O=${O:-build/optics}
 clang $CF tests/input.c "$O"/dev/libptdevices.a -o build/test-input -pthread
 clang $CF tests/agent-transfer.c src/export.c "$O"/dev/agent.o "$O"/diagnostics.o -o build/test-agent-transfer -pthread
 if [ "${1-}" = "--test" ]; then
+    sh tools/check-softmmu.sh # the CPU without HVF: the software TLB (epicycle/softmmu.c)
     sh tools/check-nvram.sh
     python3 tests/classic-soak.py
     sh tools/check-leopard-closeout.sh

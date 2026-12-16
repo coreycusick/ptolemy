@@ -28,6 +28,23 @@
 #include <sys/time.h>
 #include <ucontext.h>
 #endif
+/* A user-mode host on Darwin (macOS, iOS; PT_SOFTMMU without HVF): code memory is MAP_JIT, writable or executable per
+ * thread (jit_write), and x18 is the platform register. The HVF engine writes its code through its own mapping. */
+#if defined(__APPLE__) && !defined(PT_HVF)
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#define PT_DARWIN_USER 1
+#define PT_MAP_JIT MAP_JIT
+static void jit_write(int on) {
+    pthread_jit_write_protect_np(!on);
+}
+#else
+#define PT_DARWIN_USER 0
+#define PT_MAP_JIT 0
+static void jit_write(int on) {
+    (void)on;
+}
+#endif
 
 enum {
     X_LINK = 1,
@@ -992,9 +1009,38 @@ static int ea_x(int a, int b) {
     op3(ADDw, T0, ra, rb);
     return T0;
 }
+/* PT_SOFTMMU (softmmu.c): guest data through a software TLB instead of host mappings (HVF tables, the stand's EA
+ * windows), for hosts with neither a hypervisor nor 4 KiB pages (iOS). x28 holds the TLB of the current mode (real,
+ * DR PR=0, DR PR=1), x24 and x25 leave the register pool. Each access looks up its page: an entry {read tag, write
+ * tag, host addend} hits when 0 <= EA - tag <= 4096 - size, and then the host address is addend + EA, the access the
+ * same instruction as before with x24 for x28. A miss (or an access across a page) puts the poison base in x24: the
+ * access faults in a 4 GiB PROT_NONE reservation and the environment fills the entry and retries, emulates a device or
+ * a page-crossing access, or delivers the DSI (softmmu.c). */
+int jit_softmmu;
+unsigned jit_sm_bits = 12; // 2^bits entries per mode (8 <= bits <= 20)
+enum {
+    SMB = 24,
+    SMT = 25
+};
+/* x24 = the host base for an access of sz bytes at the EA in w<e> (st: a store); the access is then [x24, w<e>, uxtw]
+ * (or [x24 + EA]). Returns the base register: x24, or x28 without PT_SOFTMMU. */
+static int sm_base(int e, int sz, int st) {
+    if (!jit_softmmu)
+        return MEM;
+    E(0xD3400000u | 12u << 16 | (12u + jit_sm_bits - 1) << 10 | (uint32_t)e << 5 | SMT); // ubfx x25, x<e>, #12, #bits
+    E(0x8B000000u | SMT << 16 | 4u << 10 | MEM << 5 | SMT); // add x25, x28, x25, lsl #4
+    ldrx(SMB, SMT, 8); // x24 = addend
+    ldrw(SMT, SMT, st ? 4 : 0); // w25 = tag
+    E(0x4B000000u | SMT << 16 | (uint32_t)e << 5 | SMT); // sub w25, w<e>, w25
+    E(0x7100001Fu | (uint32_t)(4096 - sz) << 10 | SMT << 5); // cmp w25, #(4096 - sz)
+    E(0x54000040u | LS); // b.ls +8
+    E(0xF85F8000u | MEM << 5 | SMB); // ldur x24, [x28, #-8]: the poison base
+    return SMB;
+}
 /* A load or store at [x28, w<ea>, uxtw]: guest memory from its base register. */
 static void ldst(uint32_t op, int t, int ea) {
-    E(op | ea << 16 | MEM << 5 | t);
+    int b = sm_base(ea, 1 << (op >> 30), !(op >> 22 & 1));
+    E(op | ea << 16 | (uint32_t)b << 5 | t);
 }
 // Address: zbase -> [x<base>, #off]; otherwise base = a register holding the 32-bit EA, access [x28, w<base>, uxtw].
 typedef struct {
@@ -1453,7 +1499,7 @@ fload(int sgl, int d,
         if (zbase)
             E(0xF9400000 | ea << 5 | T1);
         else
-            E(0xF8604800 | ea << 16 | MEM << 5 | T1);
+            E(0xF8604800 | ea << 16 | (uint32_t)sm_base(ea, 8, 0) << 5 | T1);
         E(0xDAC00C00 | T1 << 5 | T1);
         fbits_store(d, T1);
         return;
@@ -1500,7 +1546,7 @@ static void fstore(int sgl, int s, int ea) { // stfs/stfd: stfs per Book I (bits
         if (zbase)
             E(0xF9000000 | ea << 5 | T1);
         else
-            E(0xF8204800 | ea << 16 | MEM << 5 | T1);
+            E(0xF8204800 | ea << 16 | (uint32_t)sm_base(ea, 8, 1) << 5 | T1);
         return;
     }
     E(0xD3400000 | 52u << 16 | 62u << 10 | T1 << 5 | T2);
@@ -4062,7 +4108,7 @@ static int r_emit(uint32_t in, uint32_t pc, int probe) {
         }
         logi(ANDi, ANDw, T0, e, ~15u);
         if (!zbase)
-            E(0x8B204000 | T0 << 16 | MEM << 5 | T0); // add x16, x28, w16, uxtw
+            E(0x8B204000 | T0 << 16 | (uint32_t)sm_base(T0, 16, !ld) << 5 | T0); // add x16, x28, w16, uxtw
         /* One 16-byte access and a byte reversal through v15 (2 instructions; two 8-byte accesses, rev and the moves
          * between GPRs and the vector register took 6): a vector loop of dav1d's shape ran 26-29% faster (b6-c260,
          * vmx-prep fixture). A device access has no syndrome (ISV) then: hvf.c does an LDR/STR Q to a device as two
@@ -6003,7 +6049,8 @@ static int tr(uint32_t in, uint32_t pc) {
             uint32_t vo = OFF(vr) + 16u * D;
             logi(ANDi, ANDw, T0, e, ~15u);
             if (!zbase)
-                E(0x8B204000 | T0 << 16 | MEM << 5 | T0); // add x16, x28, w16, uxtw
+                E(0x8B204000 | T0 << 16 | (uint32_t)sm_base(T0, 16, !(xo == 103 || xo == 359)) << 5 |
+                  T0); // add x16, x28, w16, uxtw
             if (xo == 103 || xo == 359) {
                 E(0xF9400000 | T0 << 5 | T1);
                 E(0xF9400400 | T0 << 5 | T2);
@@ -6344,7 +6391,7 @@ static int tr(uint32_t in, uint32_t pc) {
                 ldrw(T1, ENV, OFF(reserve_val));
                 E(REVw | T1 << 5 | T1);
                 if (!zbase)
-                    E(0x8B204000 | T2 << 16 | MEM << 5 | T2); // add x30, x28, w30, uxtw
+                    E(0x8B204000 | T2 << 16 | (uint32_t)sm_base(T2, 4, 1) << 5 | T2); // add x30, x28, w30, uxtw
                 E(0x88E0FC00 | T1 << 16 | T2 << 5 | T0); // casal w17, w16, [x30]: w17 = what was there
                 ldrw(T0, ENV, OFF(reserve_val));
                 E(REVw | T0 << 5 | T0);
@@ -6371,11 +6418,12 @@ static int tr(uint32_t in, uint32_t pc) {
         case 1014: { // dcbz: 32 zero bytes
             int e = ea_x(A, B);
             logi(ANDi, ANDw, T2, e, ~31u);
+            int db = zbase ? MEM : sm_base(T2, 32, 1); // one page: the four stores share the lookup
             for (int k = 0; k < 4; k++) {
                 if (zbase)
                     E(0xF9000000 | (uint32_t)k << 10 | T2 << 5 | ZR); // str xzr, [x30, #8k]
                 else {
-                    E(0xF8204800 | T2 << 16 | MEM << 5 | ZR);
+                    E(0xF8204800 | T2 << 16 | (uint32_t)db << 5 | ZR);
                     if (k < 3)
                         E(0x11002000 | T2 << 5 | T2);
                 } // str xzr, [x28, w30, uxtw]; +8
@@ -6930,7 +6978,8 @@ static void init(CPU *c) {
         b_to(exit_common);
         enter = jit_vm_enter;
     } else {
-        buf = mmap(0, 64 << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        buf = mmap(0, 64 << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | PT_MAP_JIT, -1, 0);
+        jit_write(1);
         if (buf == MAP_FAILED) {
             perror("jit mmap");
             exit(1);
@@ -6962,9 +7011,16 @@ static void init(CPU *c) {
         enter = (int (*)(CPU *, void *))(void *)jit_tramp;
     }
     init_cpu(c);
-    zbase = jit_zbase >= 0 ? jit_zbase : (!c->mem && !env_on("PT_NOZB"));
+    zbase = jit_softmmu ? 0 : jit_zbase >= 0 ? jit_zbase : (!c->mem && !env_on("PT_NOZB"));
     if (zbase)
         POOL[NPOOL++] = MEM;
+    if (jit_softmmu || PT_DARWIN_USER) { // x24/x25: the TLB lookup's; x18: Darwin's platform register
+        int n = 0;
+        for (int i = 0; i < NPOOL; i++)
+            if (!(jit_softmmu && (POOL[i] == SMB || POOL[i] == SMT)) && !(PT_DARWIN_USER && POOL[i] == 18))
+                POOL[n++] = POOL[i];
+        NPOOL = n;
+    }
     flush_all();
     maxblk = envi("PT_MAXBLK", maxblk);
     if (maxblk < 1)
@@ -8168,7 +8224,9 @@ void jit_run(
         if (c->bgen != seen_bgen)
             c->vs_ok = 0; // BATs changed in real mode: no published slot may be installed before the pass above
         uint64_t tv = stats ? jit_now() : 0, flush0 = st_cflush;
+        jit_write(0);
         int why = enter(c, code);
+        jit_write(1);
         code = NULL;
         if (st_cflush != flush0 && why == X_LINK)
             continue; // another CPU flushed the code while this one waited to leave it: the link site is gone
@@ -8201,7 +8259,9 @@ void jit_run(
                     fprintf(stderr, " %08x", *p);
                 CPU jit1 = *c;
                 *c = before;
+                jit_write(0);
                 enter(c, ran);
+                jit_write(1);
                 fprintf(stderr, "\n  same block repeated: r%u = %08x (first run %08x)\n", in >> 21 & 31,
                         c->gpr[in >> 21 & 31], jit1.gpr[in >> 21 & 31]);
                 c->halted = 1;

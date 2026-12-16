@@ -21,6 +21,7 @@ tests (`-s`: supervisor mode, exceptions, 750 MMU).
 | `interp970.c`, `mmu970.c` | experimental PowerPC 970 (G5) interpreter and MMU, not part of the app (below) |
 | `linux.c` | Linux stand: ELF loader, Linux PPC system calls; bare metal with RAM in a memfd and EA windows filled on SIGSEGV |
 | `hvf.c` | Hypervisor.framework VM (macOS): ARM page tables that mirror the PPC MMU, filled on access faults; DSI from JIT code; the HVF stand's `main` |
+| `softmmu.c` | software MMU (`PT_SOFTMMU`), for hosts without a hypervisor or 4 KiB pages (iOS): per-mode software TLBs that JIT code looks up itself, filled, emulated (devices, page crossings) or turned into a DSI from the fault of a poisoned access |
 | `hv.entitlements` | the `com.apple.security.hypervisor` entitlement for signing the HVF stand, the probes and the product |
 | `profdump.py` | reads `prof.bin`: the hottest PPC blocks and their ARM64 code (capstone) |
 
@@ -55,6 +56,13 @@ HVF stand `ptv` (macOS on Apple silicon), from `epicycle/`:
 
     clang -O2 -DPT_HVF -o ptv hvf.c linux.c interp.c mmu.c jit.c altivec.c -framework Hypervisor
     codesign -s - -f --entitlements hv.entitlements ptv
+
+Software-MMU stand (`PT_SOFTMMU=1`, no hypervisor; AArch64 Linux or macOS), from `epicycle/`:
+
+    cc -O2 -fno-delete-null-pointer-checks -pthread -o pt interp.c mmu.c linux.c jit.c altivec.c softmmu.c -lm
+
+On macOS the stand's JIT runs only with `PT_SOFTMMU=1` (code memory is `MAP_JIT`, x18 stays out of the register
+pool). `sh tools/check-softmmu.sh` builds it and runs the CPU tests through the software TLB.
 
 The product links the same sources with `-DPT_HVF -DPT_NO_MAIN` (`tools/build-optics.sh`); `build.sh` also builds
 CPU unit tests from `interp.c`, `mmu.c` and `altivec.c`.
@@ -109,6 +117,9 @@ PowerPC test programs:
   `PT_VMX_FP2` (`fast_paths` in `jit.c`). `NAME=0` switches one off; `PT_CPU_FAST=0` all of them, for A/B against the
   paths as they were; a name set explicitly wins. `PT_FP_FR`, `PT_FP_SGL`, `PT_VMX_MEM`, `PT_VMX_VSCR`, `PT_VMX_FP`,
   `PT_VMX_VR_CACHE` (the VRs in NEON registers) and `PT_VMX_LVX_Q` are on unless set to 0.
+- `PT_SOFTMMU=1` (stands): guest data through the software TLB (`softmmu.c`) instead of host mappings;
+  `PT_SM_BITS=n` (8..20, default 12): 2^n entries per mode. With `PT_STATS=1` the stand prints its fills, emulated
+  accesses, DSIs and flushes.
 - `PT_CPUS=2` (the machine, a G4, not with `--interpreter`): a second CPU on its own host thread. `PT_SMP_SERIAL=1`:
   the two take turns and nothing runs in parallel, to tell a concurrency defect from any other.
 
@@ -195,7 +206,12 @@ the lab cannot check it because Unicorn has no FR.
   their reason.
 - An EA past 2^32 (base + positive offset, formed in 64 bits by the JIT) wraps in the VM, where VA 4-8 GiB aliases
   EA 0-4 GiB in every root (the engine lives from 8 GiB); the Linux stand does not wrap it.
-- x18 belongs to the register cache: fine on Linux and in the VM, not for a macOS user-mode host.
+- x18 belongs to the register cache: fine on Linux and in the VM; a Darwin user-mode host (`PT_SOFTMMU`) leaves it
+  out.
+- `PT_SOFTMMU` (work in progress, the `softmmu` branch): one CPU only; x24 and x25 leave the register cache for the
+  lookup (about 8 instructions per access on a hit); icbi with DR=1 runs in the interpreter; `stwcx.` with two CPUs
+  to a device or across a page aborts; on iOS the JIT's code memory still needs a mirrored mapping in place of
+  `pthread_jit_write_protect_np`.
 
 `PT_FP_MOVES` is a bit-preserving FP-register path for fmr/fneg/fabs/fnabs; it keeps the write-through recovery
 contract and does not extend the single-format cache. `PT_FP_DIRECTED` is a guarded native path for finite RN=1/2/3
