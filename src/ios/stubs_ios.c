@@ -2,7 +2,7 @@
  * What the Mac build gets from macOS-only units and the iOS app goes without (for now):
  *   net_macos.m       vmnet: the iOS app uses the rootless user-mode NAT (--network-user, net_user.c)
  *   web_macos.m,      the web gateway for old browsers and Antikythera (WebKit on the Mac): off (PT_WEB=0,
- *   antikythera/*     PT_ANTIKYTHERA=0), the guest's port 80 goes straight out
+ *   antikythera       PT_ANTIKYTHERA=0), the guest's port 80 goes straight out
  *   camera_macos.m    the Mac's camera as the guest's USB camera: no pictures (PT_CAMERA unset: no camera) */
 #include "net.h"
 #include "web.h"
