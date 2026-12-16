@@ -2456,7 +2456,24 @@ static NSArray<UIMenuElement *> *screen_menu_items(UIViewController *vc) {
     }
     NSString *title = shown ? [NSString stringWithFormat:@"Size (now %@; next start)", [@(shown) stringByReplacingOccurrencesOfString:@"x" withString:@" \u00D7 "]]
                             : @"Size (next start)";
+    UIAction *adjust = [UIAction actionWithTitle:@"Adjust Screen in Laptop Mode\u2026"
+                                           image:[UIImage systemImageNamed:@"rectangle.dashed"]
+                                      identifier:nil
+                                         handler:^(UIAction *a) {
+                                             (void)a;
+                                             [controller beginScreenEdit];
+                                         }];
+    UIAction *bezel = [UIAction actionWithTitle:@"Screen in the Bezel"
+                                          image:[UIImage systemImageNamed:@"arrow.uturn.backward"]
+                                     identifier:nil
+                                        handler:^(UIAction *a) {
+                                            (void)a;
+                                            [controller resetScreen];
+                                        }];
+    if (CGRectIsNull(controller.customScreen))
+        bezel.attributes = UIMenuElementAttributesDisabled;
     return @[
+        [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[ adjust, bezel ]],
         [UIMenu menuWithTitle:@"Scaling" image:[UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right"] identifier:nil options:UIMenuOptionsDisplayInline children:scaling],
         [UIMenu menuWithTitle:title image:[UIImage systemImageNamed:@"aspectratio"] identifier:nil options:0 children:sizes]
     ];

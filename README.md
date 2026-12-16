@@ -520,7 +520,7 @@ the toolbar, quit; both screen settings are also on the Edit screen), and on a b
 near-square screen
 (an open iPhone Duo) a laptop button: the machine as a PowerBook G4 Titanium held open, its 1152 x 768 screen in the
 lid above the fold and a multi-touch keyboard (a tapped modifier holds for the next key) and trackpad with its button
-on the deck below. Laptop Skin > Adjust Screen moves and resizes the screen anywhere over the skin (drag;
+on the deck below. Adjust Screen (in the Screen and Laptop Skin menus) moves and resizes the screen anywhere over the skin (drag;
 a corner or a pinch resizes, keeping the image's shape), kept per machine; Screen in the Bezel puts it back. The
 laptop has skins, per machine (Edit) or live (the toolbar): Titanium (a 3:2 screen) and
 Black (all matte black, black keyboard; 4:3), drawn as Ptolemy's own laptop without makers' marks (the earlier
