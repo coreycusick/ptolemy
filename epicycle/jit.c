@@ -17,10 +17,12 @@
 #include "ppc.h"
 #include "smp.h"
 #include "vmx_neon.h"
+#include <errno.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <time.h>
 #ifdef __linux__
@@ -40,6 +42,7 @@
 #include <pthread.h>
 #define PT_DARWIN_USER 1
 #if TARGET_OS_IPHONE
+#include <unistd.h>
 #define PT_MAP_JIT 0
 #define PT_JIT_MIRROR_DEFAULT 1
 static void jit_write(int on) {
@@ -216,6 +219,37 @@ int64_t jit_delta;
 /* jit_mirror: n bytes written here and executed jit_delta bytes away - an anonymous read-write mapping and a second,
  * read-execute mapping of its pages (vm_remap, as QEMU's split W^X on Darwin). MAP_FAILED when the host refuses code
  * (an iOS process without JIT permission). */
+#if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+/* iOS 26 on TXM hardware (A15 and later phones): a debugged process still may not make its own pages executable;
+ * the debugger has to. StikDebug's universal.js script handles brk #0xf00d with x16 = the command: 1 prepares a
+ * region (x0 = 0: it allocates x1 bytes read-execute, writes each page through the debugger so that TXM takes them
+ * as the debugger's, and returns the address in x0), 0 detaches the debugger. */
+__asm__(".text\n.p2align 2\n"
+        "_pt_jit26_prepare:\n\tmov x16, #1\n\tbrk #0xf00d\n\tret\n"
+        "_pt_jit26_detach:\n\tmov x16, #0\n\tbrk #0xf00d\n\tret\n");
+void *pt_jit26_prepare(void *addr, size_t len) __asm__("_pt_jit26_prepare");
+void pt_jit26_detach(void) __asm__("_pt_jit26_detach");
+int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+/* JIT permission: CS_DEBUGGED (a debugger attached once, e.g. StikDebug's "Enable JIT"). */
+int pt_jit_debugged(void) {
+    uint32_t f = 0;
+    return csops(getpid(), 0 /* CS_OPS_STATUS */, &f, sizeof f) == 0 && (f & 0x10000000u);
+}
+#define PT_JIT_TXM 1
+#endif
+#ifdef PT_JIT_TXM
+/* The new code mapping answers: mov w0, #42; ret, run at the execute address. */
+static int mirror_test(uint32_t *rw, int64_t delta) {
+    fprintf(stderr, "ptolemy: JIT test: run code at %p\n", (void *)((char *)rw + delta));
+    fflush(stderr);
+    rw[0] = 0x52800540;
+    rw[1] = 0xD65F03C0;
+    __builtin___clear_cache((char *)rw + delta, (char *)rw + delta + 8);
+    int r = ((int (*)(void))(void *)((char *)rw + delta))();
+    rw[0] = rw[1] = 0;
+    return r == 42;
+}
+#endif
 static uint32_t *mirror_alloc(size_t n) {
 #ifdef __APPLE__
     void *rw = mmap(0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -229,13 +263,67 @@ static uint32_t *mirror_alloc(size_t n) {
         fprintf(stderr, "ptolemy: JIT code mirror: vm_remap %d\n", (int)k);
         return MAP_FAILED;
     }
-    if (mprotect((void *)rx, n, PROT_READ | PROT_EXEC)) {
-        perror("ptolemy: JIT code mirror: no execute permission (is JIT enabled for this app?)");
+    if (mprotect((void *)rx, n, PROT_READ | PROT_EXEC) == 0) {
+        jit_delta = (int64_t)rx - (int64_t)(uintptr_t)rw;
+        fprintf(stderr, "ptolemy: JIT code written at %p, run at %p\n", rw, (void *)rx);
+        return rw;
+    }
+#ifdef PT_JIT_TXM
+    int e = errno;
+    vm_deallocate(mach_task_self(), rx, n);
+    munmap(rw, n);
+    if (!pt_jit_debugged()) {
+        fprintf(stderr, "ptolemy: no JIT: execute permission refused (%s) and no debugger has attached. Enable JIT "
+                        "for Ptolemy in StikDebug (on iOS 26 with TXM: with the script universal.js).\n",
+                strerror(e));
         return MAP_FAILED;
     }
-    jit_delta = (int64_t)rx - (int64_t)(uintptr_t)rw;
-    fprintf(stderr, "ptolemy: JIT code written at %p, run at %p\n", rw, (void *)rx);
-    return rw;
+    fprintf(stderr,
+            "ptolemy: execute permission refused (%s) though JIT is on: TXM. Asking the debugger (StikDebug, "
+            "universal.js) for %zu MiB of JIT code; this takes a few seconds.\n",
+            strerror(e), n >> 20);
+    fflush(stderr);
+    void *x = pt_jit26_prepare(NULL, n);
+    if (!x) {
+        fprintf(stderr, "ptolemy: the debugger gave no JIT region (is StikDebug running universal.js for Ptolemy?)\n");
+        return MAP_FAILED;
+    }
+    vm_address_t w = 0;
+    k = vm_remap(mach_task_self(), &w, n, 0, VM_FLAGS_ANYWHERE, mach_task_self(), (vm_address_t)x, FALSE, &cur, &max,
+                 VM_INHERIT_NONE);
+    if (k != KERN_SUCCESS) {
+        fprintf(stderr, "ptolemy: JIT region %p: vm_remap %d\n", x, (int)k);
+        return MAP_FAILED;
+    }
+    k = vm_protect(mach_task_self(), w, n, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+    if (k != KERN_SUCCESS) {
+        fprintf(stderr, "ptolemy: JIT region %p: no write mapping, vm_protect %d (max %d)\n", x, (int)k, (int)max);
+        return MAP_FAILED;
+    }
+    jit_delta = (int64_t)(uintptr_t)x - (int64_t)w;
+    fprintf(stderr, "ptolemy: JIT code written at %p, run at %p (the debugger's region)\n", (void *)w, x);
+    /* The software MMU raises SIGSEGV often; with a debugger attached each one would stop the process. */
+    const char *d = getenv("PT_JIT_DETACH");
+    if (!d || atoi(d)) {
+        if (!mirror_test((uint32_t *)w, jit_delta)) {
+            fprintf(stderr, "ptolemy: JIT test returned the wrong value\n");
+            return MAP_FAILED;
+        }
+        fprintf(stderr, "ptolemy: JIT test passed; detaching the debugger\n");
+        fflush(stderr);
+        pt_jit26_detach();
+        if (!mirror_test((uint32_t *)w, jit_delta)) {
+            fprintf(stderr, "ptolemy: JIT test after detaching returned the wrong value\n");
+            return MAP_FAILED;
+        }
+        fprintf(stderr, "ptolemy: JIT test after detaching passed\n");
+    }
+    return (uint32_t *)w;
+#else
+    fprintf(stderr, "ptolemy: JIT code mirror: no execute permission: %s (is JIT enabled for this app?)\n",
+            strerror(errno));
+    return MAP_FAILED;
+#endif
 #else
     (void)n;
     fprintf(stderr, "ptolemy: PT_JIT_MIRROR is for Darwin hosts\n");

@@ -7,7 +7,7 @@
 #   PT_IOS_ROM        the firmware (openbios-ppc); default: the one in /Applications/Ptolemy.app
 #   PT_IOS_IDENTITY   codesign identity (default "-": ad hoc, for signing again on the way to the phone)
 #   PT_IOS_BUNDLE_ID  default com.coreycusick.ptolemy
-#   PT_IOS_ENTITLEMENTS  default ios/Ptolemy.entitlements (JIT, extended addressing, increased memory limit)
+#   PT_IOS_ENTITLEMENTS  default ios/Ptolemy.entitlements (debugging for JIT, extended addressing, increased memory limit)
 # Left out on iOS (src/ios/stubs_ios.c): vmnet (the user-mode NAT is used), the web gateway and Antikythera, the camera.
 set -eu
 cd "$(dirname "$0")/.."

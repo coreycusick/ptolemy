@@ -20,6 +20,7 @@
 #include "stand_window.h"
 #include "pt_boot_mode.h"
 #include <pthread.h>
+#include <unistd.h>
 #include <stdatomic.h>
 
 int pt_firmware_main(int argc, char **argv);
@@ -590,8 +591,36 @@ static void read_env(NSString *path) {
             setenv([l substringToIndex:eq.location].UTF8String, [l substringFromIndex:eq.location + 1].UTF8String, 1);
     }
 }
+#if !TARGET_OS_SIMULATOR
+int pt_jit_debugged(void); /* epicycle/jit.c */
+/* JIT comes from a debugger attaching (StikDebug): until then the engine cannot run, so wait for it. */
+static void wait_for_jit(void) {
+    if (pt_jit_debugged())
+        return;
+    fprintf(stderr, "ptolemy (iOS): waiting for JIT (StikDebug)\n");
+    fflush(stderr);
+    __block UIAlertController *a = nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        a = [UIAlertController
+            alertControllerWithTitle:@"Waiting for JIT"
+                             message:@"Open StikDebug and enable JIT for Ptolemy. On iOS 26 with TXM, choose the "
+                                     @"script universal.js. Ptolemy starts the machine once JIT is on."
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [controller presentViewController:a animated:YES completion:nil];
+    });
+    while (!pt_jit_debugged())
+        usleep(250000);
+    fprintf(stderr, "ptolemy (iOS): JIT is on\n");
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        [a dismissViewControllerAnimated:NO completion:nil];
+    });
+}
+#endif
 static void *engine(void *arg) {
     (void)arg;
+#if !TARGET_OS_SIMULATOR
+    wait_for_jit();
+#endif
     NSString *docs = documents();
     NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:@"ptolemy-engine"];
     NSString *given = [NSString stringWithContentsOfFile:[docs stringByAppendingPathComponent:@"ptolemy-args.txt"]

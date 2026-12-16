@@ -1,14 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Ptolemy for iOS (tools/build-ios.sh). JIT: the engine writes its code through one mapping and runs it from a
-     second, read-execute one (epicycle/jit.c, jit_mirror), which needs JIT permission for the process
-     (dynamic-codesigning, or a debugger-enabled JIT). Memory: 4 GiB reservations for guest RAM and the software MMU,
+     second, read-execute one (epicycle/jit.c, jit_mirror), which needs JIT permission for the process:
+     a debugger attaching (StikDebug; get-task-allow lets it). On iOS 26 with TXM the debugger also prepares the
+     execute mapping (StikDebug's universal.js script). dynamic-codesigning is Apple's own and no profile grants it. Memory: 4 GiB reservations for guest RAM and the software MMU,
      and up to 2 GiB of guest RAM in use. -->
 <plist version="1.0">
 <dict>
 	<key>get-task-allow</key>
-	<true/>
-	<key>dynamic-codesigning</key>
 	<true/>
 	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
 	<true/>
