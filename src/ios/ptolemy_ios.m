@@ -4129,6 +4129,23 @@ static void launch(PTMachine *m) {
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [self startPending];
+    [self askAgainIfNoScript];
+}
+/* Opened from StikDebug's own Enable JIT: it runs a script only for apps it knows by name, so on a TXM phone it
+ * attaches and lets go without universal.js. Ptolemy then asks it again itself, with the script (once a minute at
+ * most, so the two never bounce). */
+- (void)askAgainIfNoScript {
+#if !TARGET_OS_SIMULATOR
+    if (!jit_without_script() || controller)
+        return;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    double now = NSDate.date.timeIntervalSince1970;
+    if (now - [d doubleForKey:@"PTAskedStikDebug"] < 60)
+        return;
+    [d setDouble:now forKey:@"PTAskedStikDebug"];
+    fprintf(stderr, "ptolemy (iOS): StikDebug attached without universal.js: asking it again with the script\n");
+    ask_stikdebug(self);
+#endif
 }
 - (void)start:(PTMachine *)m {
     BOOL jit = jit_on();
