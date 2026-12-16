@@ -507,11 +507,17 @@ permission and the extended-addressing and increased-memory-limit entitlements (
 opens on a library of machines in its Documents folder (Files: On My iPhone > Ptolemy): each is a folder in
 `Machines/` with its `.sparsebundle` disk (the Mac's, as it is, or a blank one the library makes), `nvram.bin` and
 `machine.plist` (the disc inserted, whether to start from it, memory); `.iso`/`.cdr` discs in Documents are shared,
-and the library imports them from Files. It shows whether JIT is on and warns before starting a machine without it.
-The machine's toolbar has the on-screen keyboard, a menu (hide the toolbar, quit), and on a big, near-square screen
+and the library imports them from Files. A machine's Edit screen has the desktop's settings: disc and whether to start
+from it, processor (G3 750, G4 7400, 7447A, 7455; one processor without the hypervisor), memory, graphics card (Radeon
+9700, 9000, 7500) and its memory, and the network (the user-mode NAT on the phone's connection, on or off; the Realtek
+card or Apple GMAC). The library shows whether JIT is on and warns before starting a machine without it. The machine's
+toolbar has the on-screen keyboard, a menu (change the disc, Send Files, hide the toolbar, quit), and on a big,
+near-square screen
 (an open iPhone Duo) a laptop button: the machine as a PowerBook G4 Titanium held open, its 1152 x 768 screen in the
 lid above the fold and a multi-touch keyboard (a tapped modifier holds for the next key) and trackpad with its button
-on the deck below. `ptolemy-env.txt` (in Documents, or a machine's folder) sets the engine's environment, a
+on the deck below. Send Files puts the chosen files and folders on a CD (ISO 9660 with Joliet names, written on the
+phone) named "Files" in the drive: the desktop's Send Files needs Ptolemy Tools in the guest, which only the Mac
+installs. Mac OS X holds the drive while a disc is mounted: eject it there before changing discs. `ptolemy-env.txt` (in Documents, or a machine's folder) sets the engine's environment, a
 machine's `ptolemy-args.txt` its arguments; the run's output is `session.log` in Documents. Not on iOS yet: vmnet
 (the user-mode NAT is used), the web gateway and Antikythera, the camera, `.dmg` media (hdiutil), more than one
 machine per launch or restarting in place (a guest restart ends the run; open the app again).

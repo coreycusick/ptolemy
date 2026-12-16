@@ -22,7 +22,11 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include "stand_window.h"
 #include "pt_boot_mode.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <stdatomic.h>
 
@@ -875,6 +879,8 @@ typedef struct {
 @end
 
 // --- the machine's window -------------------------------------------------------------------------------------------
+static NSArray<UIMenuElement *> *disc_menu_items(UIViewController *vc); /* the toolbar's Disc menu, made when shown */
+static void send_files(UIViewController *vc);
 /* The guest's screen, the toolbar (keyboard, PowerBook, menu), and on a big (near-square) screen the PowerBook look:
  * the lid above the fold, the deck below. */
 static BOOL big_screen(UIView *v) {
@@ -937,7 +943,19 @@ static BOOL big_screen(UIView *v) {
     self.menuButton = [self barButton:@"ellipsis.circle" action:nil];
     self.menuButton.showsMenuAsPrimaryAction = YES;
     __weak PTViewController *weak = self;
+    UIDeferredMenuElement *discItems = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^done)(NSArray<UIMenuElement *> *)) {
+        done(weak ? disc_menu_items(weak) : @[]);
+    }];
     self.menuButton.menu = [UIMenu menuWithChildren:@[
+        [UIMenu menuWithTitle:@"Disc" image:[UIImage systemImageNamed:@"opticaldisc"] identifier:nil options:0 children:@[ discItems ]],
+        [UIAction actionWithTitle:@"Send Files to the Machine\u2026"
+                            image:[UIImage systemImageNamed:@"square.and.arrow.down.on.square"]
+                       identifier:nil
+                          handler:^(UIAction *a) {
+                              (void)a;
+                              if (weak)
+                                  send_files(weak);
+                          }],
         [UIAction actionWithTitle:@"Hide Toolbar"
                             image:[UIImage systemImageNamed:@"eye.slash"]
                        identifier:nil
@@ -1202,6 +1220,25 @@ static uint64_t sparsebundle_size(NSString *path) {
     return v;
 }
 
+/* The desktop's choices (product/InstallCore.swift cpus, gpus), less the Dual G4: without the hypervisor the engine runs
+ * one processor. */
+static NSArray<NSArray<NSString *> *> *cpu_choices(void) {
+    return @[ @[ @"750", @"PowerPC G3 750" ], @[ @"7400", @"PowerPC G4 7400" ], @[ @"7447a", @"PowerPC G4 7447A" ],
+              @[ @"7455", @"PowerPC G4 7455" ] ];
+}
+static NSArray<NSArray<NSString *> *> *gpu_choices(void) {
+    return @[ @[ @"9700", @"ATI Radeon 9700" ], @[ @"9000", @"ATI Radeon 9000" ], @[ @"7500", @"ATI Radeon 7500" ] ];
+}
+static NSArray<NSArray<NSString *> *> *nic_choices(void) {
+    return @[ @[ @"rtl", @"Realtek RTL8139" ], @[ @"gmac", @"Apple GMAC" ] ];
+}
+static NSString *choice_name(NSArray<NSArray<NSString *> *> *list, NSString *key) {
+    for (NSArray<NSString *> *c in list)
+        if ([c[0] isEqualToString:key])
+            return c[1];
+    return key;
+}
+
 @interface PTMachine : NSObject
 @property(nonatomic, copy) NSString *dir;
 @property(nonatomic, strong) NSMutableDictionary *settings;
@@ -1244,6 +1281,23 @@ static uint64_t sparsebundle_size(NSString *path) {
     int v = [self.settings[@"ram-mb"] intValue];
     return v ? v : 1024;
 }
+- (NSString *)cpu {
+    return self.settings[@"cpu"] ?: @"7447a";
+}
+- (NSString *)gpu {
+    return self.settings[@"gpu"] ?: @"9700";
+}
+- (int)vramMB { /* the Radeon 7500 had 64 MB at most */
+    int v = [self.settings[@"vram-mb"] intValue];
+    return [self.gpu isEqualToString:@"7500"] ? 64 : v ? v : 128;
+}
+- (BOOL)network {
+    id v = self.settings[@"network"];
+    return v ? [v boolValue] : YES;
+}
+- (NSString *)nic {
+    return self.settings[@"nic"] ?: @"rtl";
+}
 - (void)save {
     [self.settings writeToFile:[self.dir stringByAppendingPathComponent:@"machine.plist"] atomically:YES];
 }
@@ -1252,13 +1306,525 @@ static uint64_t sparsebundle_size(NSString *path) {
     uint64_t sz = d ? sparsebundle_size(d) : 0;
     NSMutableArray *parts = [NSMutableArray new];
     [parts addObject:d ? [NSString stringWithFormat:@"%.0f GB disk", sz / 1e9] : @"no disk"];
+    [parts addObject:[choice_name(cpu_choices(), self.cpu) stringByReplacingOccurrencesOfString:@"PowerPC " withString:@""]];
     [parts addObject:[NSString stringWithFormat:@"%d MB", self.ramMB]];
+    [parts addObject:[choice_name(gpu_choices(), self.gpu) stringByReplacingOccurrencesOfString:@"ATI " withString:@""]];
+    if (!self.network)
+        [parts addObject:@"offline"];
     NSString *cd = self.cd;
     if (cd)
         [parts addObject:[NSString stringWithFormat:@"%@ %@", self.bootCD ? @"booting" : @"disc", cd.lastPathComponent]];
     return [parts componentsJoinedByString:@" · "];
 }
 @end
+
+static PTMachine *running; /* the machine this process runs */
+
+/* A document picker's answer, to a block. */
+@interface PTPicker : NSObject <UIDocumentPickerDelegate>
+@property(nonatomic, copy) void (^picked)(NSArray<NSURL *> *);
+@end
+static PTPicker *current_picker;
+@implementation PTPicker
+- (void)documentPicker:(UIDocumentPickerViewController *)p didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)p;
+    if (self.picked)
+        self.picked(urls);
+    current_picker = nil;
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)p {
+    (void)p;
+    current_picker = nil;
+}
+@end
+static void pick(UIViewController *vc, NSArray<UTType *> *types, BOOL many, void (^picked)(NSArray<NSURL *> *)) {
+    UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
+    p.allowsMultipleSelection = many;
+    current_picker = [PTPicker new];
+    current_picker.picked = picked;
+    p.delegate = current_picker;
+    [vc presentViewController:p animated:YES completion:nil];
+}
+static NSArray<UTType *> *disc_types(void) {
+    NSMutableArray *types = [NSMutableArray arrayWithObject:UTTypeDiskImage];
+    for (NSString *e in disc_extensions()) {
+        UTType *t = [UTType typeWithFilenameExtension:e];
+        if (t)
+            [types addObject:t];
+    }
+    [types addObject:UTTypeData];
+    return types;
+}
+/* Discs picked in Files: moved into Documents (copies already); the names they have there. */
+static NSArray<NSString *> *import_discs(NSArray<NSURL *> *urls) {
+    NSMutableArray *names = [NSMutableArray new];
+    for (NSURL *u in urls) {
+        NSString *dest = [documents() stringByAppendingPathComponent:u.lastPathComponent];
+        [NSFileManager.defaultManager removeItemAtPath:dest error:nil];
+        NSError *e = nil;
+        if ([NSFileManager.defaultManager moveItemAtURL:u toURL:[NSURL fileURLWithPath:dest] error:&e])
+            [names addObject:u.lastPathComponent];
+        else
+            fprintf(stderr, "ptolemy (iOS): import %s: %s\n", u.path.UTF8String, e.localizedDescription.UTF8String);
+    }
+    return names;
+}
+static void tell(UIViewController *vc, NSString *title, NSString *text) {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:text preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    UIViewController *top = vc;
+    while (top.presentedViewController)
+        top = top.presentedViewController;
+    [top presentViewController:a animated:YES completion:nil];
+}
+/* The running machine's CD/DVD drive (firmware.c media_change, slot 0): path nil ejects. remember: the machine starts
+ * with this disc next time too. done: after it went in. */
+static void change_disc(UIViewController *vc, NSString *path, BOOL remember, void (^done)(void)) {
+    if (!config || !config->media) {
+        tell(vc, @"No machine is running", nil);
+        return;
+    }
+    char *p = path ? strdup(path.fileSystemRepresentation) : NULL;
+    int (*media)(const char *, int) = config->media;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int e = media(p, 0);
+        free(p);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (e == EPERM)
+                tell(vc, path ? @"The drive is in use" : @"Mac OS X holds the disc",
+                     @"Mac OS X is using the disc in the drive. Eject it there first (drag it to the Trash, or press "
+                     @"the eject key), then try again.");
+            else if (e == EBUSY)
+                tell(vc, @"The drive is busy", @"It is still changing discs. Try again in a moment.");
+            else if (e)
+                tell(vc, @"The disc didn't go in", [NSString stringWithFormat:@"%s", strerror(e)]);
+            else {
+                if (remember && running) {
+                    if (path)
+                        running.settings[@"cd"] = path.lastPathComponent;
+                    else
+                        [running.settings removeObjectForKey:@"cd"];
+                    [running save];
+                }
+                if (done)
+                    done();
+            }
+        });
+    });
+}
+static NSArray<UIMenuElement *> *disc_menu_items(UIViewController *vc) {
+    NSMutableArray *items = [NSMutableArray new];
+    __weak UIViewController *weak = vc;
+    NSString *current = running.settings[@"cd"];
+    for (NSString *d in discs()) {
+        UIAction *x = [UIAction actionWithTitle:d
+                                          image:nil
+                                     identifier:nil
+                                        handler:^(UIAction *a) {
+                                            (void)a;
+                                            change_disc(weak, [documents() stringByAppendingPathComponent:d], YES, nil);
+                                        }];
+        x.state = [current isEqualToString:d] ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [items addObject:x];
+    }
+    UIAction *import = [UIAction actionWithTitle:@"Import from Files…"
+                                           image:[UIImage systemImageNamed:@"folder"]
+                                      identifier:nil
+                                         handler:^(UIAction *a) {
+                                             (void)a;
+                                             pick(weak, disc_types(), NO, ^(NSArray<NSURL *> *urls) {
+                                                 NSString *n = import_discs(urls).firstObject;
+                                                 if (n)
+                                                     change_disc(weak, [documents() stringByAppendingPathComponent:n], YES, nil);
+                                             });
+                                         }];
+    UIAction *eject = [UIAction actionWithTitle:@"Eject"
+                                          image:[UIImage systemImageNamed:@"eject"]
+                                     identifier:nil
+                                        handler:^(UIAction *a) {
+                                            (void)a;
+                                            change_disc(weak, nil, YES, nil);
+                                        }];
+    [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[ import, eject ]]];
+    return items;
+}
+
+/* Send Files: the chosen files and folders as a CD (ISO 9660 with Joliet names, which Mac OS X shows) named "Files",
+ * put in the drive; Mac OS X shows it on the desktop and the files are copied from there. Each file's data once, both
+ * directory trees pointing at it. Files of 4 GB or more do not fit an ISO 9660 extent. */
+@interface PTIsoNode : NSObject {
+  @public
+    uint32_t dlba[2], dsize[2], lba, number;
+}
+@property(nonatomic, copy) NSString *name, *src;
+@property(nonatomic) BOOL dir;
+@property(nonatomic) uint64_t size;
+@property(nonatomic, strong) NSMutableArray<PTIsoNode *> *kids;
+@property(nonatomic, weak) PTIsoNode *parent;
+@property(nonatomic) NSUInteger index; /* among its parent's children, from 1: the primary tree's name */
+@end
+@implementation PTIsoNode
+@end
+static void le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v, p[1] = (uint8_t)(v >> 8), p[2] = (uint8_t)(v >> 16), p[3] = (uint8_t)(v >> 24);
+}
+static void be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24), p[1] = (uint8_t)(v >> 16), p[2] = (uint8_t)(v >> 8), p[3] = (uint8_t)v;
+}
+static void both32(uint8_t *p, uint32_t v) {
+    le32(p, v);
+    be32(p + 4, v);
+}
+static void both16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)v, p[1] = (uint8_t)(v >> 8), p[2] = (uint8_t)(v >> 8), p[3] = (uint8_t)v;
+}
+/* A name in tree t: 0 the primary ("N00001" folders, "N00001.;1" files), 1 Joliet (UCS-2, big-endian). */
+static int iso_name(PTIsoNode *n, int t, uint8_t *out) {
+    if (!t) {
+        char b[16];
+        int k = snprintf(b, sizeof b, n.dir ? "N%05lu" : "N%05lu.;1", (unsigned long)n.index);
+        memcpy(out, b, (size_t)k);
+        return k;
+    }
+    NSUInteger len = MIN(n.name.length, 64);
+    for (NSUInteger i = 0; i < len; i++) {
+        unichar c = [n.name characterAtIndex:i];
+        out[2 * i] = (uint8_t)(c >> 8), out[2 * i + 1] = (uint8_t)c;
+    }
+    return (int)(2 * len);
+}
+static int iso_rec_len(int n) {
+    return 33 + n + ((33 + n) & 1);
+}
+/* A record's place in a directory's extent: records do not cross sectors. */
+static uint32_t iso_place(uint32_t *off, int len) {
+    if (*off % 2048 + (uint32_t)len > 2048)
+        *off = (*off / 2048 + 1) * 2048;
+    uint32_t at = *off;
+    *off += (uint32_t)len;
+    return at;
+}
+static void iso_rec(uint8_t *p, uint32_t lba, uint32_t size, BOOL dir, const uint8_t *name, int n, const uint8_t *date) {
+    p[0] = (uint8_t)iso_rec_len(n);
+    p[1] = 0;
+    both32(p + 2, lba);
+    both32(p + 10, size);
+    memcpy(p + 18, date, 7);
+    p[25] = dir ? 2 : 0;
+    p[26] = p[27] = 0;
+    both16(p + 28, 1);
+    p[32] = (uint8_t)n;
+    memcpy(p + 33, name, (size_t)n);
+}
+static NSString *joliet_safe(NSString *name) {
+    NSMutableString *m = [name mutableCopy];
+    for (NSString *bad in @[ @"*", @"/", @":", @";", @"?", @"\\" ])
+        [m replaceOccurrencesOfString:bad withString:@"_" options:0 range:NSMakeRange(0, m.length)];
+    if (m.length > 64) { /* keep the extension */
+        NSString *ext = m.pathExtension;
+        NSUInteger keep = ext.length && ext.length < 10 ? 64 - ext.length - 1 : 64;
+        NSString *base = [m substringToIndex:keep];
+        return ext.length && ext.length < 10 ? [base stringByAppendingFormat:@".%@", ext] : base;
+    }
+    return m;
+}
+static PTIsoNode *iso_tree(NSString *path, NSString **problem) {
+    PTIsoNode *n = [PTIsoNode new];
+    BOOL dir = NO;
+    if (![NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&dir])
+        return nil;
+    n.src = path;
+    n.dir = dir;
+    n.name = path.lastPathComponent;
+    if (!dir) {
+        n.size = [[NSFileManager.defaultManager attributesOfItemAtPath:path error:nil] fileSize];
+        if (n.size >= 0xFFFFF800ull) {
+            *problem = [NSString stringWithFormat:@"%@ is 4 GB or more: too large for a disc.", n.name];
+            return nil;
+        }
+        return n;
+    }
+    n.kids = [NSMutableArray new];
+    for (NSString *k in [NSFileManager.defaultManager contentsOfDirectoryAtPath:path error:nil]) {
+        if ([k isEqualToString:@".DS_Store"])
+            continue;
+        PTIsoNode *c = iso_tree([path stringByAppendingPathComponent:k], problem);
+        if (*problem)
+            return nil;
+        if (c)
+            [n.kids addObject:c];
+    }
+    return n;
+}
+/* Names unique within each folder, sorted (as ISO 9660 wants), numbered for the primary tree; folders breadth-first. */
+static void iso_prepare(PTIsoNode *d, NSMutableArray<PTIsoNode *> *dirs) {
+    NSMutableSet *seen = [NSMutableSet new];
+    for (PTIsoNode *c in d.kids) {
+        NSString *base = joliet_safe(c.name), *name = base;
+        for (int i = 2; [seen containsObject:name.lowercaseString]; i++)
+            name = joliet_safe(c.dir || !base.pathExtension.length
+                                   ? [NSString stringWithFormat:@"%@ %d", base, i]
+                                   : [NSString stringWithFormat:@"%@ %d.%@", base.stringByDeletingPathExtension, i, base.pathExtension]);
+        [seen addObject:name.lowercaseString];
+        c.name = name;
+        c.parent = d;
+    }
+    [d.kids sortUsingComparator:^NSComparisonResult(PTIsoNode *a, PTIsoNode *b) {
+        return [a.name compare:b.name options:NSLiteralSearch];
+    }];
+    NSUInteger i = 1;
+    for (PTIsoNode *c in d.kids)
+        c.index = i++;
+}
+static BOOL iso_write_all(int fd, const void *b, size_t n) {
+    const uint8_t *p = b;
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w <= 0)
+            return NO;
+        p += w;
+        n -= (size_t)w;
+    }
+    return YES;
+}
+static NSString *make_files_iso(NSArray<NSURL *> *urls, NSString *out, NSString **problem) {
+    PTIsoNode *root = [PTIsoNode new];
+    root.dir = YES;
+    root.name = @"";
+    root.kids = [NSMutableArray new];
+    for (NSURL *u in urls) {
+        PTIsoNode *c = iso_tree(u.path, problem);
+        if (*problem)
+            return nil;
+        if (c)
+            [root.kids addObject:c];
+    }
+    /* breadth-first: the path tables' order */
+    NSMutableArray<PTIsoNode *> *dirs = [NSMutableArray arrayWithObject:root];
+    for (NSUInteger i = 0; i < dirs.count; i++) {
+        iso_prepare(dirs[i], dirs);
+        for (PTIsoNode *c in dirs[i].kids)
+            if (c.dir)
+                [dirs addObject:c];
+    }
+    uint8_t name[160];
+    uint32_t ptsize[2] = {0, 0};
+    for (NSUInteger i = 0; i < dirs.count; i++) {
+        PTIsoNode *d = dirs[i];
+        d->number = (uint32_t)i + 1;
+        for (int t = 0; t < 2; t++) {
+            int n = d == root ? 1 : iso_name(d, t, name);
+            ptsize[t] += (uint32_t)(8 + n + (n & 1));
+            uint32_t off = 0;
+            iso_place(&off, 34);
+            iso_place(&off, 34);
+            for (PTIsoNode *c in d.kids)
+                iso_place(&off, iso_rec_len(iso_name(c, t, name)));
+            d->dsize[t] = (off + 2047) / 2048 * 2048;
+        }
+    }
+    uint32_t lba = 19, ptl[2], ptm[2];
+    for (int t = 0; t < 2; t++) {
+        uint32_t secs = (ptsize[t] + 2047) / 2048;
+        ptl[t] = lba;
+        lba += secs;
+        ptm[t] = lba;
+        lba += secs;
+    }
+    for (int t = 0; t < 2; t++)
+        for (PTIsoNode *d in dirs) {
+            d->dlba[t] = lba;
+            lba += d->dsize[t] / 2048;
+        }
+    NSMutableArray<PTIsoNode *> *files = [NSMutableArray new];
+    for (PTIsoNode *d in dirs)
+        for (PTIsoNode *c in d.kids)
+            if (!c.dir) {
+                c->lba = lba;
+                lba += (uint32_t)((c.size + 2047) / 2048);
+                [files addObject:c];
+            }
+    uint32_t total = lba;
+    /* dates */
+    time_t now = time(NULL);
+    struct tm tm;
+    gmtime_r(&now, &tm);
+    uint8_t date[7] = {(uint8_t)tm.tm_year, (uint8_t)(tm.tm_mon + 1), (uint8_t)tm.tm_mday, (uint8_t)tm.tm_hour,
+                       (uint8_t)tm.tm_min, (uint8_t)tm.tm_sec, 0};
+    char stamp[18];
+    snprintf(stamp, sizeof stamp, "%04d%02d%02d%02d%02d%02d00", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+             tm.tm_hour, tm.tm_min, tm.tm_sec);
+    int fd = open(out.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        *problem = [NSString stringWithFormat:@"%s", strerror(errno)];
+        return nil;
+    }
+    uint8_t *sec = calloc(1, 2048);
+    BOOL ok = YES;
+    for (int i = 0; i < 16 && ok; i++)
+        ok = iso_write_all(fd, sec, 2048);
+    /* the volume descriptors: primary, Joliet (UCS-2 level 3), end */
+    for (int t = 0; t < 2 && ok; t++) {
+        memset(sec, 0, 2048);
+        sec[0] = t ? 2 : 1;
+        memcpy(sec + 1, "CD001", 5);
+        sec[6] = 1;
+        if (!t) {
+            memset(sec + 8, ' ', 64);
+            memcpy(sec + 40, "FILES", 5);
+            memset(sec + 190, ' ', 623);
+        } else {
+            for (int k = 8; k < 72; k += 2)
+                sec[k] = 0, sec[k + 1] = ' ';
+            const char *v = "Files";
+            for (int k = 0; v[k]; k++)
+                sec[40 + 2 * k] = 0, sec[41 + 2 * k] = (uint8_t)v[k];
+            for (int k = 190; k < 702; k += 2)
+                sec[k] = 0, sec[k + 1] = ' ';
+            sec[88] = 0x25, sec[89] = 0x2F, sec[90] = 0x45;
+        }
+        both32(sec + 80, total);
+        both16(sec + 120, 1);
+        both16(sec + 124, 1);
+        both16(sec + 128, 2048);
+        both32(sec + 132, ptsize[t]);
+        le32(sec + 140, ptl[t]);
+        be32(sec + 148, ptm[t]);
+        static const uint8_t dot = 0;
+        iso_rec(sec + 156, root->dlba[t], root->dsize[t], YES, &dot, 1, date);
+        memcpy(sec + 813, stamp, 16);
+        memcpy(sec + 830, stamp, 16);
+        memset(sec + 847, '0', 16);
+        memset(sec + 864, '0', 16);
+        sec[881] = 1;
+        ok = iso_write_all(fd, sec, 2048);
+    }
+    if (ok) {
+        memset(sec, 0, 2048);
+        sec[0] = 255;
+        memcpy(sec + 1, "CD001", 5);
+        sec[6] = 1;
+        ok = iso_write_all(fd, sec, 2048);
+    }
+    /* the path tables: L (little-endian), M (big-endian), for each tree */
+    for (int t = 0; t < 2 && ok; t++)
+        for (int big = 0; big < 2 && ok; big++) {
+            uint32_t secs = (ptsize[t] + 2047) / 2048;
+            uint8_t *pt = calloc(secs, 2048), *q = pt;
+            for (PTIsoNode *d in dirs) {
+                int n = d == root ? 1 : iso_name(d, t, name);
+                if (d == root)
+                    name[0] = 0;
+                q[0] = (uint8_t)n;
+                q[1] = 0;
+                uint16_t parent = (uint16_t)(d == root ? 1 : d.parent->number);
+                if (big) {
+                    be32(q + 2, d->dlba[t]);
+                    q[6] = (uint8_t)(parent >> 8), q[7] = (uint8_t)parent;
+                } else {
+                    le32(q + 2, d->dlba[t]);
+                    q[6] = (uint8_t)parent, q[7] = (uint8_t)(parent >> 8);
+                }
+                memcpy(q + 8, name, (size_t)n);
+                q += 8 + n + (n & 1);
+            }
+            ok = iso_write_all(fd, pt, (size_t)secs * 2048);
+            free(pt);
+        }
+    /* the directories */
+    for (int t = 0; t < 2 && ok; t++)
+        for (PTIsoNode *d in dirs) {
+            uint8_t *x = calloc(1, d->dsize[t]);
+            uint32_t off = 0;
+            static const uint8_t self_name = 0, parent_name = 1;
+            PTIsoNode *up = d == root ? root : d.parent;
+            iso_rec(x + iso_place(&off, 34), d->dlba[t], d->dsize[t], YES, &self_name, 1, date);
+            iso_rec(x + iso_place(&off, 34), up->dlba[t], up->dsize[t], YES, &parent_name, 1, date);
+            for (PTIsoNode *c in d.kids) {
+                int n = iso_name(c, t, name);
+                uint32_t at = iso_place(&off, iso_rec_len(n));
+                if (c.dir)
+                    iso_rec(x + at, c->dlba[t], c->dsize[t], YES, name, n, date);
+                else
+                    iso_rec(x + at, c->lba, (uint32_t)c.size, NO, name, n, date);
+            }
+            ok = iso_write_all(fd, x, d->dsize[t]);
+            free(x);
+        }
+    /* the files' data, each padded to whole sectors */
+    uint8_t *buf = malloc(1 << 20);
+    for (PTIsoNode *f in files) {
+        if (!ok)
+            break;
+        int in = open(f.src.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+        uint64_t left = f.size;
+        while (ok && left) {
+            ssize_t r = in >= 0 ? read(in, buf, (size_t)MIN(left, (uint64_t)(1 << 20))) : -1;
+            if (r <= 0) { /* shorter than it was: zeros */
+                memset(buf, 0, 1 << 20);
+                r = (ssize_t)MIN(left, (uint64_t)(1 << 20));
+            }
+            ok = iso_write_all(fd, buf, (size_t)r);
+            left -= (uint64_t)r;
+        }
+        if (in >= 0)
+            close(in);
+        uint32_t pad = (uint32_t)((2048 - f.size % 2048) % 2048);
+        memset(sec, 0, 2048);
+        if (ok && pad)
+            ok = iso_write_all(fd, sec, pad);
+    }
+    free(buf);
+    free(sec);
+    if (close(fd) || !ok) {
+        *problem = [NSString stringWithFormat:@"Writing the disc failed: %s", strerror(errno)];
+        unlink(out.fileSystemRepresentation);
+        return nil;
+    }
+    return out;
+}
+static NSString *send_dir(void) {
+    return [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject
+        stringByAppendingPathComponent:@"Send"];
+}
+static void send_files(UIViewController *vc) {
+    if (!config || !config->media) {
+        tell(vc, @"No machine is running", nil);
+        return;
+    }
+    __weak UIViewController *weak = vc;
+    pick(vc, @[ UTTypeItem, UTTypeFolder ], YES, ^(NSArray<NSURL *> *urls) {
+        if (!urls.count)
+            return;
+        UIAlertController *wait = [UIAlertController alertControllerWithTitle:@"Preparing the files…"
+                                                                      message:nil
+                                                               preferredStyle:UIAlertControllerStyleAlert];
+        [weak presentViewController:wait animated:YES completion:nil];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [NSFileManager.defaultManager createDirectoryAtPath:send_dir() withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *out = [send_dir() stringByAppendingPathComponent:[NSString stringWithFormat:@"Files-%ld.iso", (long)time(NULL)]];
+            NSString *problem = nil;
+            NSString *iso = make_files_iso(urls, out, &problem);
+            for (NSURL *u in urls) /* the picker's copies */
+                [NSFileManager.defaultManager removeItemAtURL:u error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [wait dismissViewControllerAnimated:YES
+                                         completion:^{
+                                             if (!iso) {
+                                                 tell(weak, @"The files can't be sent", problem);
+                                                 return;
+                                             }
+                                             fprintf(stderr, "ptolemy (iOS): Send Files: %s\n", iso.UTF8String);
+                                             change_disc(weak, iso, NO, ^{
+                                                 tell(weak, @"Files sent",
+                                                      @"They are on the disc “Files” on the Mac's desktop: "
+                                                      @"drag them from there to keep them, then eject the disc.");
+                                             });
+                                         }];
+            });
+        });
+    });
+}
 
 /* Before machines: a disk in Documents itself becomes a machine of its own (with the NVRAM, and the disc inserted). */
 static void migrate(void) {
@@ -1374,8 +1940,17 @@ static void *engine(void *arg) {
                 @"--rom", rom, @"--radeon-fast", @"--disk", disk, @"--ram-mb",
                 @(getenv("PT_IOS_RAM_MB") ?: [NSString stringWithFormat:@"%d", m.ramMB].UTF8String), @"--audio",
                 @"--nvram", [m.dir stringByAppendingPathComponent:@"nvram.bin"], @"--of", @"auto-boot?=true",
-                @"--network-user", @"--window", @"--seconds", @"0", @"--cpu", @"7447a", @"--vram-mb", @"128"
+                @"--window", @"--seconds", @"0", @"--cpu", m.cpu, @"--vram-mb", [NSString stringWithFormat:@"%d", m.vramMB]
             ]];
+            /* as the desktop's InstallCore.arguments: the 9000 as 1002:4966, the 7500 as 1002:5157 */
+            if ([m.gpu isEqualToString:@"9000"])
+                [args addObjectsFromArray:@[ @"--radeon-id", @"4966" ]];
+            else if ([m.gpu isEqualToString:@"7500"])
+                [args addObjectsFromArray:@[ @"--radeon-id", @"5157" ]];
+            if (m.network) /* the user-mode network: the phone's own connection, NAT */
+                [args addObject:@"--network-user"];
+            if (m.network && [m.nic isEqualToString:@"gmac"])
+                [args addObject:@"--network-gmac"];
             if (cd)
                 [args addObjectsFromArray:@[ @"--cd", cd ]];
             if (cd && m.bootCD)
@@ -1419,6 +1994,7 @@ static void *engine(void *arg) {
 }
 /* One machine per process (firmware.c's state): the library gives way to the machine's window for good. */
 static void launch(PTMachine *m) {
+    running = m;
     read_env([m.dir stringByAppendingPathComponent:@"ptolemy-env.txt"]);
     choose_mode(big_screen(main_window.rootViewController.view));
     controller = [PTViewController new];
@@ -1439,174 +2015,305 @@ static void launch(PTMachine *m) {
 }
 
 // --- the library: machines, a new machine, discs -------------------------------------------------------------------
-@interface PTNewMachineController : UITableViewController <UIDocumentPickerDelegate>
+/* A machine's settings, as the desktop's Settings: name, disc, processor and memory, graphics, network; a new machine
+ * (machine nil) also its disk's size. */
+@interface PTMachineEditController : UITableViewController
+@property(nonatomic, strong) PTMachine *machine;
 @property(nonatomic, copy) void (^done)(void);
 @end
-@implementation PTNewMachineController {
+@implementation PTMachineEditController {
+    NSMutableArray<NSDictionary *> *_sections; /* title, footer, cells */
     UITextField *_name;
-    UISegmentedControl *_size, *_ram;
-    UIButton *_disc;
-    NSString *_chosen;
+    UISegmentedControl *_size, *_ram, *_vram;
+    UISwitch *_bootCD, *_network;
+    UIButton *_disc, *_cpuButton, *_gpuButton, *_nicButton;
+    NSString *_chosenDisc, *_cpu, *_gpu, *_nic;
+    UITableViewCell *_deleteCell;
 }
 - (instancetype)init {
     return [super initWithStyle:UITableViewStyleInsetGrouped];
 }
+- (UITableViewCell *)row:(NSString *)title control:(UIView *)v {
+    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    c.selectionStyle = UITableViewCellSelectionStyleNone;
+    c.textLabel.text = title;
+    v.translatesAutoresizingMaskIntoConstraints = NO;
+    [c.contentView addSubview:v];
+    UILayoutGuide *m = c.contentView.layoutMarginsGuide;
+    NSMutableArray *k = [NSMutableArray arrayWithArray:@[
+        [v.trailingAnchor constraintEqualToAnchor:m.trailingAnchor],
+        [v.centerYAnchor constraintEqualToAnchor:c.contentView.centerYAnchor],
+        [c.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:48],
+    ]];
+    if (!title)
+        [k addObject:[v.leadingAnchor constraintEqualToAnchor:m.leadingAnchor]];
+    else if (![v isKindOfClass:[UISwitch class]])
+        [k addObject:[v.leadingAnchor constraintGreaterThanOrEqualToAnchor:m.leadingAnchor constant:130]];
+    [NSLayoutConstraint activateConstraints:k];
+    return c;
+}
+/* A pop-up button of (key, name) choices; set is told the key chosen. */
+- (UIButton *)popup:(NSArray<NSArray<NSString *> *> *)choices current:(NSString *)current set:(void (^)(NSString *))set {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.showsMenuAsPrimaryAction = YES;
+    b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentTrailing;
+    b.titleLabel.adjustsFontSizeToFitWidth = YES;
+    __weak UIButton *wb = b;
+    __block void (^build)(NSString *) = nil;
+    void (^make)(NSString *) = ^(NSString *cur) {
+        NSMutableArray *items = [NSMutableArray new];
+        for (NSArray<NSString *> *c in choices) {
+            UIAction *x = [UIAction actionWithTitle:c[1]
+                                              image:nil
+                                         identifier:nil
+                                            handler:^(UIAction *a) {
+                                                (void)a;
+                                                set(c[0]);
+                                                build(c[0]);
+                                            }];
+            x.state = [c[0] isEqualToString:cur] ? UIMenuElementStateOn : UIMenuElementStateOff;
+            [items addObject:x];
+        }
+        wb.menu = [UIMenu menuWithChildren:items];
+        [wb setTitle:choice_name(choices, cur) forState:UIControlStateNormal];
+    };
+    build = make;
+    make(current);
+    return b;
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"New Machine";
+    PTMachine *m = self.machine;
+    self.title = m ? m.name : @"New Machine";
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
                                                                                           target:self
                                                                                           action:@selector(cancel)];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Create"
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:m ? @"Save" : @"Create"
                                                                               style:UIBarButtonItemStyleDone
                                                                              target:self
-                                                                             action:@selector(create)];
+                                                                             action:@selector(save)];
     _name = [UITextField new];
     _name.placeholder = @"Tiger";
-    _name.text = @"Tiger";
+    _name.text = m ? m.name : @"Tiger";
     _name.clearButtonMode = UITextFieldViewModeWhileEditing;
     _name.autocorrectionType = UITextAutocorrectionTypeNo;
     _size = [[UISegmentedControl alloc] initWithItems:@[ @"10 GB", @"20 GB", @"40 GB", @"80 GB" ]];
     _size.selectedSegmentIndex = 1;
     _ram = [[UISegmentedControl alloc] initWithItems:@[ @"512 MB", @"1 GB", @"1.5 GB", @"2 GB" ]];
-    _ram.selectedSegmentIndex = 3;
+    NSUInteger ri = [@[ @512, @1024, @1536, @2048 ] indexOfObject:@(m ? m.ramMB : 2048)];
+    _ram.selectedSegmentIndex = ri == NSNotFound ? 3 : (NSInteger)ri;
+    _vram = [[UISegmentedControl alloc] initWithItems:@[ @"128 MB", @"256 MB" ]];
+    _vram.selectedSegmentIndex = m && m.vramMB == 256 ? 1 : 0;
+    _bootCD = [UISwitch new];
+    _bootCD.on = m ? m.bootCD : YES;
+    _network = [UISwitch new];
+    _network.on = m ? m.network : YES;
+    _chosenDisc = m ? m.settings[@"cd"] : discs().firstObject;
+    _cpu = m ? m.cpu : @"7447a";
+    _gpu = m ? m.gpu : @"9700";
+    _nic = m ? m.nic : @"rtl";
+    __weak PTMachineEditController *weak = self;
+    _cpuButton = [self popup:cpu_choices() current:_cpu set:^(NSString *k) {
+        PTMachineEditController *s2 = weak;
+        if (s2)
+            s2->_cpu = k;
+    }];
+    _gpuButton = [self popup:gpu_choices() current:_gpu set:^(NSString *k) {
+        PTMachineEditController *s2 = weak;
+        if (s2) {
+            s2->_gpu = k;
+            [s2 updateVRAM];
+        }
+    }];
+    _nicButton = [self popup:nic_choices() current:_nic set:^(NSString *k) {
+        PTMachineEditController *s2 = weak;
+        if (s2)
+            s2->_nic = k;
+    }];
     _disc = [UIButton buttonWithType:UIButtonTypeSystem];
     _disc.showsMenuAsPrimaryAction = YES;
     _disc.contentHorizontalAlignment = UIControlContentHorizontalAlignmentTrailing;
-    _chosen = discs().firstObject;
+    _disc.titleLabel.adjustsFontSizeToFitWidth = YES;
     [self updateDisc];
+    [self updateVRAM];
+    _deleteCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    _deleteCell.textLabel.text = @"Delete Machine…";
+    _deleteCell.textLabel.textColor = UIColor.systemRedColor;
+    _sections = [NSMutableArray new];
+    [_sections addObject:@{@"title" : @"Name", @"cells" : @[ [self row:nil control:_name] ]}];
+    if (!m)
+        [_sections addObject:@{
+            @"title" : @"Disk",
+            @"footer" : @"A blank disk: it takes space only as Mac OS X writes to it. Erase it with Disk Utility in the "
+                        @"installer (Utilities or Installer menu > Disk Utility), as Mac OS Extended (Journaled).",
+            @"cells" : @[ [self row:nil control:_size] ]
+        }];
+    [_sections addObject:@{
+        @"title" : @"Disc",
+        @"footer" : @"Discs are the .iso, .cdr and .toast files in Ptolemy's folder (Files: On My iPhone > Ptolemy). "
+                    @"A running machine changes discs from its toolbar menu.",
+        @"cells" : @[ [self row:@"Disc" control:_disc], [self row:@"Start from Disc" control:_bootCD] ]
+    }];
+    [_sections addObject:@{
+        @"title" : @"Processor and Memory",
+        @"footer" : @"Tiger runs on the G3 750, the G4 7400 and the G4 7447A; Panther and Mac OS 9 want the 7400 or the "
+                    @"7455. One processor: without the hypervisor there is no Dual G4.",
+        @"cells" : @[ [self row:@"Processor" control:_cpuButton], [self row:nil control:_ram] ]
+    }];
+    [_sections addObject:@{
+        @"title" : @"Graphics",
+        @"footer" : @"The Radeon 9700 has the complete 3D path (Quartz Extreme, Core Image). Jaguar has a driver only for "
+                    @"the 9000; Mac OS X 10.0 and 10.1 only for the 7500 (64 MB).",
+        @"cells" : @[ [self row:@"Card" control:_gpuButton], [self row:@"Video Memory" control:_vram] ]
+    }];
+    [_sections addObject:@{
+        @"title" : @"Network",
+        @"footer" : @"The machine shares the phone's connection (Wi-Fi or cellular) through its own NAT: the web, mail "
+                    @"and downloads work, but other computers can't reach the machine. Jaguar, Mac OS X 10.0/10.1 and "
+                    @"Mac OS 9 have no driver for the Realtek card: choose Apple GMAC for them.",
+        @"cells" : @[ [self row:@"Internet" control:_network], [self row:@"Adapter" control:_nicButton] ]
+    }];
+    if (m)
+        [_sections addObject:@{@"cells" : @[ _deleteCell ]}];
+}
+- (void)updateVRAM {
+    BOOL fixed = [_gpu isEqualToString:@"7500"]; /* 64 MB at most */
+    _vram.enabled = !fixed;
+    _vram.alpha = fixed ? 0.4 : 1;
 }
 - (void)updateDisc {
-    [_disc setTitle:_chosen ?: @"None" forState:UIControlStateNormal];
+    [_disc setTitle:_chosenDisc ?: @"None" forState:UIControlStateNormal];
     NSMutableArray *items = [NSMutableArray new];
-    __weak PTNewMachineController *weak = self;
-    [items addObject:[UIAction actionWithTitle:@"None"
+    __weak PTMachineEditController *weak = self;
+    UIAction *none = [UIAction actionWithTitle:@"None"
                                          image:nil
                                     identifier:nil
                                        handler:^(UIAction *a) {
                                            (void)a;
-                                           [weak choose:nil];
-                                       }]];
-    for (NSString *d in discs())
-        [items addObject:[UIAction actionWithTitle:d
-                                             image:[UIImage systemImageNamed:@"opticaldisc"]
-                                        identifier:nil
-                                           handler:^(UIAction *a) {
-                                               (void)a;
-                                               [weak choose:d];
-                                           }]];
+                                           [weak chooseDisc:nil];
+                                       }];
+    none.state = _chosenDisc ? UIMenuElementStateOff : UIMenuElementStateOn;
+    [items addObject:none];
+    for (NSString *d in discs()) {
+        UIAction *x = [UIAction actionWithTitle:d
+                                          image:[UIImage systemImageNamed:@"opticaldisc"]
+                                     identifier:nil
+                                        handler:^(UIAction *a) {
+                                            (void)a;
+                                            [weak chooseDisc:d];
+                                        }];
+        x.state = [_chosenDisc isEqualToString:d] ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [items addObject:x];
+    }
     [items addObject:[UIAction actionWithTitle:@"Import from Files…"
                                          image:[UIImage systemImageNamed:@"folder"]
                                     identifier:nil
                                        handler:^(UIAction *a) {
                                            (void)a;
-                                           [weak importDisc];
+                                           PTMachineEditController *s2 = weak;
+                                           if (!s2)
+                                               return;
+                                           pick(s2, disc_types(), NO, ^(NSArray<NSURL *> *urls) {
+                                               NSString *n = import_discs(urls).firstObject;
+                                               if (n)
+                                                   [weak chooseDisc:n];
+                                           });
                                        }]];
     _disc.menu = [UIMenu menuWithChildren:items];
 }
-- (void)choose:(NSString *)d {
-    _chosen = d;
-    [self updateDisc];
-}
-- (void)importDisc {
-    NSMutableArray *types = [NSMutableArray arrayWithObject:UTTypeDiskImage];
-    for (NSString *e in disc_extensions()) {
-        UTType *t = [UTType typeWithFilenameExtension:e];
-        if (t)
-            [types addObject:t];
-    }
-    [types addObject:UTTypeData];
-    UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
-    p.delegate = self;
-    [self presentViewController:p animated:YES completion:nil];
-}
-- (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-    (void)picker;
-    for (NSURL *u in urls) {
-        NSString *dest = [documents() stringByAppendingPathComponent:u.lastPathComponent];
-        [NSFileManager.defaultManager removeItemAtPath:dest error:nil];
-        NSError *e = nil;
-        if ([NSFileManager.defaultManager moveItemAtURL:u toURL:[NSURL fileURLWithPath:dest] error:&e])
-            _chosen = u.lastPathComponent;
-        else
-            fprintf(stderr, "ptolemy (iOS): import %s: %s\n", u.path.UTF8String, e.localizedDescription.UTF8String);
-    }
+- (void)chooseDisc:(NSString *)d {
+    _chosenDisc = d;
+    if (d)
+        _bootCD.on = YES;
     [self updateDisc];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tv {
     (void)tv;
-    return 4;
+    return (NSInteger)_sections.count;
 }
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
     (void)tv;
-    (void)s;
-    return 1;
+    return (NSInteger)[_sections[(NSUInteger)s][@"cells"] count];
 }
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s {
     (void)tv;
-    return @[ @"Name", @"Disk", @"Memory", @"Install Disc" ][(NSUInteger)s];
+    return _sections[(NSUInteger)s][@"title"];
 }
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
     (void)tv;
-    if (s == 1)
-        return @"A blank disk: it takes space only as Mac OS X writes to it. Erase it with Disk Utility in the "
-               @"installer (Installer menu > Disk Utility), as Mac OS Extended (Journaled).";
-    if (s == 3)
-        return @"Discs are the .iso, .cdr and .toast files in Ptolemy's folder (Files: On My iPhone > Ptolemy). "
-               @"The machine starts from the disc until you choose otherwise in the library.";
-    return nil;
+    return _sections[(NSUInteger)s][@"footer"];
 }
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
     (void)tv;
-    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-    c.selectionStyle = UITableViewCellSelectionStyleNone;
-    UIView *v = @[ _name, _size, _ram, _disc ][(NSUInteger)ip.section];
-    if (ip.section == 3) {
-        c.textLabel.text = @"Disc";
-    }
-    v.translatesAutoresizingMaskIntoConstraints = NO;
-    [c.contentView addSubview:v];
-    UILayoutGuide *m = c.contentView.layoutMarginsGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [v.trailingAnchor constraintEqualToAnchor:m.trailingAnchor],
-        [v.centerYAnchor constraintEqualToAnchor:c.contentView.centerYAnchor],
-        ip.section == 3 ? [v.leadingAnchor constraintEqualToAnchor:m.leadingAnchor constant:60]
-                        : [v.leadingAnchor constraintEqualToAnchor:m.leadingAnchor],
-        [c.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:48],
-    ]];
-    return c;
+    return _sections[(NSUInteger)ip.section][@"cells"][(NSUInteger)ip.row];
+}
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [tv deselectRowAtIndexPath:ip animated:YES];
+    if ([tv cellForRowAtIndexPath:ip] != _deleteCell)
+        return;
+    PTMachine *m = self.machine;
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:@"Delete %@?", m.name]
+                         message:@"Its disk and everything on it are deleted for good. Discs stay."
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Delete"
+                                          style:UIAlertActionStyleDestructive
+                                        handler:^(UIAlertAction *x) {
+                                            (void)x;
+                                            [NSFileManager.defaultManager removeItemAtPath:m.dir error:nil];
+                                            void (^done)(void) = self.done;
+                                            [self dismissViewControllerAnimated:YES completion:done];
+                                        }]];
+    [self presentViewController:a animated:YES completion:nil];
 }
 - (void)cancel {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
-- (void)create {
+- (void)fail:(NSError *)e {
+    tell(self, self.machine ? @"Can't save the machine" : @"Can't make the machine", e.localizedDescription);
+}
+- (void)save {
     NSString *name = [_name.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
     name = [[name componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/:"]]
         componentsJoinedByString:@"-"];
     if (!name.length || [name hasPrefix:@"."])
-        name = @"Tiger";
+        name = self.machine ? self.machine.name : @"Tiger";
     NSString *dir = [machines_dir() stringByAppendingPathComponent:name];
-    for (int i = 2; [NSFileManager.defaultManager fileExistsAtPath:dir]; i++)
-        dir = [machines_dir() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@ %d", name, i]];
-    static const uint64_t gb[] = {10, 20, 40, 80};
-    static const int mb[] = {512, 1024, 1536, 2048};
+    NSFileManager *fm = NSFileManager.defaultManager;
     NSError *e = nil;
-    if (![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&e] ||
-        !make_sparsebundle([dir stringByAppendingPathComponent:@"Disk.sparsebundle"],
-                           gb[_size.selectedSegmentIndex] * 1000000000ull / 512 * 512, &e)) {
-        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Can't make the machine"
-                                                                   message:e.localizedDescription
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:a animated:YES completion:nil];
-        return;
+    PTMachine *m = self.machine;
+    if (!m || ![name isEqualToString:m.name])
+        for (int i = 2; [fm fileExistsAtPath:dir]; i++)
+            dir = [machines_dir() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@ %d", name, i]];
+    if (!m) {
+        static const uint64_t gb[] = {10, 20, 40, 80};
+        if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&e] ||
+            !make_sparsebundle([dir stringByAppendingPathComponent:@"Disk.sparsebundle"],
+                               gb[_size.selectedSegmentIndex] * 1000000000ull / 512 * 512, &e)) {
+            [self fail:e];
+            return;
+        }
+        m = [[PTMachine alloc] initWithDir:dir];
+    } else if (![dir isEqualToString:m.dir]) {
+        if (![fm moveItemAtPath:m.dir toPath:dir error:&e]) {
+            [self fail:e];
+            return;
+        }
+        m.dir = dir;
     }
-    PTMachine *m = [[PTMachine alloc] initWithDir:dir];
+    static const int mb[] = {512, 1024, 1536, 2048};
     m.settings[@"ram-mb"] = @(mb[_ram.selectedSegmentIndex]);
-    if (_chosen) {
-        m.settings[@"cd"] = _chosen;
-        m.settings[@"boot-cd"] = @YES;
-    }
+    if (_chosenDisc)
+        m.settings[@"cd"] = _chosenDisc;
+    else
+        [m.settings removeObjectForKey:@"cd"];
+    m.settings[@"boot-cd"] = @(_bootCD.on);
+    m.settings[@"cpu"] = _cpu;
+    m.settings[@"gpu"] = _gpu;
+    m.settings[@"vram-mb"] = _vram.selectedSegmentIndex ? @256 : @128;
+    m.settings[@"network"] = @(_network.on);
+    m.settings[@"nic"] = _nic;
     [m save];
     void (^done)(void) = self.done;
     [self dismissViewControllerAnimated:YES completion:done];
@@ -1656,13 +2363,21 @@ static void launch(PTMachine *m) {
     _machines = [PTMachine all];
     [self.tableView reloadData];
 }
-- (void)newMachine {
-    PTNewMachineController *n = [PTNewMachineController new];
+- (void)edit:(PTMachine *)m {
+    PTMachineEditController *n = [PTMachineEditController new];
+    n.machine = m;
     __weak PTLibraryController *weak = self;
     n.done = ^{
         [weak reload];
     };
     [self presentViewController:[[UINavigationController alloc] initWithRootViewController:n] animated:YES completion:nil];
+}
+- (void)newMachine {
+    [self edit:nil];
+}
+- (void)editButton:(UIButton *)b {
+    if ((NSUInteger)b.tag < _machines.count)
+        [self edit:_machines[(NSUInteger)b.tag]];
 }
 - (void)importDisc {
     UIDocumentPickerViewController *p =
@@ -1693,8 +2408,8 @@ static void launch(PTMachine *m) {
 }
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
     (void)tv;
-    return s == 1 ? @"Tap a machine to start it; touch and hold for its disc, memory and more. Add discs with the disc "
-                    @"button, or copy them into Ptolemy's folder (Files: On My iPhone > Ptolemy)."
+    return s == 1 ? @"Tap a machine to start it, Edit for its disc, processor, graphics, memory and network. Add discs "
+                    @"with the disc button, or copy them into Ptolemy's folder (Files: On My iPhone > Ptolemy)."
                   : nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
@@ -1732,8 +2447,32 @@ static void launch(PTMachine *m) {
     c.detailTextLabel.text = m.summary;
     c.detailTextLabel.textColor = UIColor.secondaryLabelColor;
     c.imageView.image = [UIImage systemImageNamed:@"desktopcomputer"];
-    c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    UIButton *edit = [UIButton buttonWithType:UIButtonTypeSystem];
+    [edit setTitle:@"Edit" forState:UIControlStateNormal];
+    edit.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightMedium];
+    edit.tag = ip.row;
+    [edit addTarget:self action:@selector(editButton:) forControlEvents:UIControlEventTouchUpInside];
+    [edit sizeToFit];
+    edit.frame = CGRectInset(edit.frame, -8, -4);
+    c.accessoryView = edit;
     return c;
+}
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)ip {
+    (void)tv;
+    if (ip.section != 1 || !_machines.count)
+        return nil;
+    PTMachine *m = _machines[(NSUInteger)ip.row];
+    __weak PTLibraryController *weak = self;
+    UIContextualAction *edit = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
+                                                                       title:@"Edit"
+                                                                     handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
+                                                                         (void)a;
+                                                                         (void)v;
+                                                                         [weak edit:m];
+                                                                         done(YES);
+                                                                     }];
+    edit.backgroundColor = UIColor.systemBlueColor;
+    return [UISwipeActionsConfiguration configurationWithActions:@[ edit ]];
 }
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tv deselectRowAtIndexPath:ip animated:YES];
@@ -1842,6 +2581,13 @@ static void launch(PTMachine *m) {
                                                                        (void)a;
                                                                        launch(m);
                                                                    }],
+                                                 [UIAction actionWithTitle:@"Edit\u2026"
+                                                                     image:[UIImage systemImageNamed:@"slider.horizontal.3"]
+                                                                identifier:nil
+                                                                   handler:^(UIAction *a) {
+                                                                       (void)a;
+                                                                       [weak edit:m];
+                                                                   }],
                                                  [UIMenu menuWithTitle:@"Disc" image:[UIImage systemImageNamed:@"opticaldisc"] identifier:nil options:0 children:discItems],
                                                  boot,
                                                  [UIMenu menuWithTitle:@"Memory" image:[UIImage systemImageNamed:@"memorychip"] identifier:nil options:0 children:ram],
@@ -1883,6 +2629,7 @@ static void launch(PTMachine *m) {
     setvbuf(stderr, NULL, _IOLBF, 0);
     fprintf(stderr, "ptolemy (iOS): launched, Documents %s\n", docs.fileSystemRepresentation);
     migrate();
+    [NSFileManager.defaultManager removeItemAtPath:send_dir() error:nil]; /* Send Files' discs of the last run */
     /* The product's environment (InstallCore.swift), less what iOS has no use for */
     setenv("PT_POINTER_V2", "1", 0);
     setenv("PT_R1_UX", "1", 0);
