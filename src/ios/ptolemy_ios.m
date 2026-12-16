@@ -3166,10 +3166,32 @@ static BOOL jit_without_script(void) {
     return pt_jit_debugged() && pt_jit_txm() && !pt_jit_traced();
 #endif
 }
+/* StikDebug's URL (HomeView.handleExternalURL): enable JIT for this app with universal.js, which it would not pick
+ * by itself (it runs a script only for an app it knows by name, or one assigned in its app list). The bundle ID is
+ * the one the sideloading tool gave, as installed. */
+static void ask_stikdebug(UIViewController *vc) {
+    NSURLComponents *c = [NSURLComponents componentsWithString:@"stikdebug://enable-jit"];
+    c.queryItems = @[
+        [NSURLQueryItem queryItemWithName:@"bundle-id" value:NSBundle.mainBundle.bundleIdentifier],
+        [NSURLQueryItem queryItemWithName:@"script-name" value:@"universal.js"]
+    ];
+    fprintf(stderr, "ptolemy (iOS): asking StikDebug: %s\n", c.URL.absoluteString.UTF8String);
+    [UIApplication.sharedApplication openURL:c.URL
+                                     options:@{}
+                           completionHandler:^(BOOL ok) {
+                               if (ok || !vc)
+                                   return;
+                               UIAlertController *a = [UIAlertController
+                                   alertControllerWithTitle:@"StikDebug didn't open"
+                                                    message:@"Install StikDebug and pair it (LocalDevVPN on), then try again."
+                                             preferredStyle:UIAlertControllerStyleAlert];
+                               [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                               [vc presentViewController:a animated:YES completion:nil];
+                           }];
+}
 static NSString *const no_script_text =
-    @"StikDebug attached without its script. On this phone (TXM) it must run universal.js for Ptolemy: in StikDebug, "
-    @"Settings > turn on Always Run Scripts, assign universal.js to Ptolemy, then quit Ptolemy and tap Enable JIT "
-    @"again.";
+    @"StikDebug attached without its script. On this phone (TXM) it must run universal.js for Ptolemy: tap here (Enable "
+    @"JIT with StikDebug) and Ptolemy asks StikDebug for it.";
 /* JIT comes from a debugger attaching (StikDebug): until then the engine cannot run, so wait for it. */
 static void wait_for_jit(void) {
     if (jit_on())
@@ -3880,8 +3902,12 @@ static void launch(PTMachine *m) {
         c.detailTextLabel.text = _jit                  ? @"Machines run at full speed."
                                  : jit_without_script() ? no_script_text
                                       : @"Without JIT, machines run in the interpreter, much slower. Turn on "
-                                        @"LocalDevVPN, open StikDebug, tap Enable JIT and pick Ptolemy (iOS 26 with "
-                                        @"TXM: with the script universal.js). This updates by itself.";
+                                        @"LocalDevVPN, then tap here: Ptolemy asks StikDebug to enable JIT with the "
+                                        @"script universal.js. This updates by itself.";
+        if (!_jit) {
+            c.selectionStyle = UITableViewCellSelectionStyleDefault;
+            c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        }
         c.imageView.image = [UIImage systemImageNamed:_jit ? @"bolt.circle.fill" : @"exclamationmark.triangle.fill"];
         c.imageView.tintColor = _jit ? UIColor.systemGreenColor : UIColor.systemOrangeColor;
 #endif
@@ -3928,6 +3954,12 @@ static void launch(PTMachine *m) {
 }
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tv deselectRowAtIndexPath:ip animated:YES];
+#if !TARGET_OS_SIMULATOR
+    if (ip.section == 0 && !_jit) {
+        ask_stikdebug(self);
+        return;
+    }
+#endif
     if (ip.section != 1)
         return;
     if (!_machines.count) {
@@ -3952,6 +3984,14 @@ static void launch(PTMachine *m) {
                                  @"open StikDebug, tap Enable JIT and pick Ptolemy (iOS 26 with TXM: with the script "
                                  @"universal.js)."
                   preferredStyle:UIAlertControllerStyleAlert];
+#if !TARGET_OS_SIMULATOR
+    [a addAction:[UIAlertAction actionWithTitle:@"Enable JIT with StikDebug"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *x) {
+                                            (void)x;
+                                            ask_stikdebug(self);
+                                        }]];
+#endif
     [a addAction:[UIAlertAction actionWithTitle:@"Start Without JIT"
                                           style:UIAlertActionStyleDefault
                                         handler:^(UIAlertAction *x) {

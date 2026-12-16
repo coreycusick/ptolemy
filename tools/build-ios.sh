@@ -119,6 +119,7 @@ cat > "$APP/Info.plist" <<PLIST
 		<key>CFBundleIconFiles</key><array><string>AppIcon60x60</string><string>AppIcon76x76</string></array>
 		<key>CFBundleIconName</key><string>AppIcon</string>
 	</dict></dict>
+	<key>LSApplicationQueriesSchemes</key><array><string>stikdebug</string></array>
 	<key>UIFileSharingEnabled</key><true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key><true/>
 	<key>UIBackgroundModes</key><array><string>audio</string></array>
