@@ -69,6 +69,15 @@ static void jit_write(int on) {
 static int jit_mirror; // code written at buf, run at buf + jit_delta (a second mapping; not the VM's)
 #endif
 
+/* The iPhoneOS toolchain may emit an unavailable __clear_cache runtime symbol. */
+static void clear_code_cache(char *start, char *end) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    sys_icache_invalidate(start, (size_t)(end - start));
+#else
+    __builtin___clear_cache(start, end);
+#endif
+}
+
 enum {
     X_LINK = 1,
     X_LOOKUP,
@@ -244,7 +253,7 @@ static int mirror_test(uint32_t *rw, int64_t delta) {
     fflush(stderr);
     rw[0] = 0x52800540;
     rw[1] = 0xD65F03C0;
-    __builtin___clear_cache((char *)rw + delta, (char *)rw + delta + 8);
+    clear_code_cache((char *)rw + delta, (char *)rw + delta + 8);
     int r = ((int (*)(void))(void *)((char *)rw + delta))();
     rw[0] = rw[1] = 0;
     return r == 42;
@@ -339,7 +348,7 @@ static int mirror_enter(CPU *c, void *code) {
 /* The instruction cache for code written at [a, b): where it runs (jit_mirror: the execute mapping). */
 static void jit_flush(void *a, void *b) {
     int64_t d = jit_mirror ? jit_delta : 0;
-    __builtin___clear_cache((char *)a + d, (char *)b + d);
+    clear_code_cache((char *)a + d, (char *)b + d);
 }
 PT_CPU_LOCAL JC *jit_vm_jc;
 PT_CPU_LOCAL uint64_t jit_vm_jc_va;

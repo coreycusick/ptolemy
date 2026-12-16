@@ -502,7 +502,8 @@ static void send_relative(int dx, int dy, unsigned buttons, int wheel) {
     PtInputEvent e = {.type = PT_INPUT_RELATIVE, .buttons = buttons, .x = dx, .y = dy, .wheel = wheel};
     sink.send(sink.opaque, &e);
 }
-/* The laptop look's skins: materials and colors of the eras, drawn as Ptolemy's own laptop (no maker's marks). corner
+/* The laptop look's skins, drawn as Ptolemy's own laptop (no maker's marks): Titanium and Black. Earlier skins (White,
+ * Bronze, Clamshell) are on the skins-backup branch; a machine set to one of them shows Titanium (Bronze: Black). corner
  * and rim are fractions of the half's smaller side and of its width; aspect is the lid screen's. */
 typedef struct {
     const char *key, *name;
@@ -518,27 +519,13 @@ typedef struct {
 static const Skin skins[] = {
     {"titanium", "Titanium", 0xCED0D1, 0xB4B6B9, 0, 0.03, 0, 1, 0x141516, 0, 0x0C0C0D, 0x1A1B1D, 0x3E4246, 0x000000,
      0xD9DCDF, 0.94, 0.10, 0.7, 0xB4B8BB, 0x7E8286, 0xBDC1C4, 0x2C2E30, 0x6A6D70, 0xC9CCCF, 1.5},
-    {"white", "White", 0xF7F7F5, 0xE2E2DF, 0, 0.07, 0, 0, 0xF1F1EF, 0x1B1B1C, 0xD6D6D2, 0xFBFBF9, 0xDCDCD8, 0x8F8F8B,
-     0x5E6166, 1.0, 0.55, 0.55, 0xEDEDEA, 0xBFBFBB, 0xF3F3F0, 0xCFCFCB, 0xFFFFFF, 0x9A9C9F, 4.0 / 3},
-    {"bronze", "Bronze", 0x2C2C2E, 0x1C1C1E, 0, 0.05, 0, 0, 0x111112, 0, 0x0F0F10, 0x6C5034, 0x8C6A46, 0x000000,
-     0xF1E4D2, 0.93, 0.14, 0.7, 0x29292B, 0x434346, 0x2F2F32, 0x101011, 0x3A3A3C, 0x8E8E92, 4.0 / 3},
-    {"clamshell-tangerine", "Clamshell, Tangerine", 0xF2F3F4, 0xD9DBDD, 0xF08A24, 0.2, 0.035, 0, 0xE3E4E6, 0x2A2A2C,
-     0xCED0D3, 0xF5F6F7, 0xD3D5D8, 0x9A9C9F, 0x45484D, 0.95, 0.45, 0.5, 0xE7E8EA, 0xF08A24, 0xF4A65A, 0xF08A24,
-     0xFFFFFF, 0x8A8D91, 4.0 / 3},
-    {"clamshell-blueberry", "Clamshell, Blueberry", 0xF2F3F4, 0xD9DBDD, 0x2F7DC6, 0.2, 0.035, 0, 0xE3E4E6, 0x2A2A2C,
-     0xCED0D3, 0xF5F6F7, 0xD3D5D8, 0x9A9C9F, 0x45484D, 0.95, 0.45, 0.5, 0xE7E8EA, 0x2F7DC6, 0x6FA6DA, 0x2F7DC6,
-     0xFFFFFF, 0x8A8D91, 4.0 / 3},
-    {"clamshell-lime", "Clamshell, Lime", 0xF2F3F4, 0xD9DBDD, 0x8CC63F, 0.2, 0.035, 0, 0xE3E4E6, 0x2A2A2C, 0xCED0D3,
-     0xF5F6F7, 0xD3D5D8, 0x9A9C9F, 0x45484D, 0.95, 0.45, 0.5, 0xE7E8EA, 0x8CC63F, 0xB3DA7E, 0x8CC63F, 0xFFFFFF,
-     0x8A8D91, 4.0 / 3},
-    {"clamshell-indigo", "Clamshell, Indigo", 0xF2F3F4, 0xD9DBDD, 0x3C3F92, 0.2, 0.035, 0, 0xE3E4E6, 0x2A2A2C,
-     0xCED0D3, 0xF5F6F7, 0xD3D5D8, 0x9A9C9F, 0x45484D, 0.95, 0.45, 0.5, 0xE7E8EA, 0x3C3F92, 0x7477B8, 0x3C3F92,
-     0xFFFFFF, 0x8A8D91, 4.0 / 3},
-    {"clamshell-graphite", "Clamshell, Graphite", 0xF2F3F4, 0xD9DBDD, 0x5F6166, 0.2, 0.035, 0, 0xE3E4E6, 0x2A2A2C,
-     0xCED0D3, 0xF5F6F7, 0xD3D5D8, 0x9A9C9F, 0x45484D, 0.95, 0.45, 0.5, 0xE7E8EA, 0x5F6166, 0x8E9095, 0x5F6166,
-     0xFFFFFF, 0x8A8D91, 4.0 / 3},
+    /* matte black all over: body, bezel, keys, trackpad; a 4:3 screen */
+    {"black", "Black", 0x28282A, 0x161617, 0, 0.06, 0, 0, 0x0E0E0F, 0, 0x0B0B0C, 0x1C1C1E, 0x3A3A3D, 0x000000,
+     0xC8C8CC, 0.97, 0.08, 0.8, 0x1F1F21, 0x3A3A3D, 0x232325, 0x0C0C0D, 0x333336, 0x7C7C82, 4.0 / 3},
 };
 static const Skin *skin_named(NSString *key) {
+    if ([key isEqualToString:@"bronze"]) /* a skin of an earlier build */
+        key = @"black";
     for (size_t i = 0; i < sizeof skins / sizeof *skins; i++)
         if ([key isEqualToString:@(skins[i].key)])
             return &skins[i];
