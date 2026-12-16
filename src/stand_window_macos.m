@@ -16,6 +16,7 @@
 #include <sys/un.h>
 #include <errno.h>
 #include <arpa/inet.h>
+#include <mach-o/dyld.h> /* _NSGetExecutablePath: not always reached through another header */
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
 #import <Carbon/Carbon.h>
