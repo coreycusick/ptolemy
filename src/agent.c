@@ -230,11 +230,16 @@ static void accept_request(PtAgent *a) {
     }
     char message[256];
     const char *why = NULL;
-    int status_request = op == 0 && !n;
+    int status_request = (op == 0 || op == 5) && !n;
     pthread_mutex_lock(&a->lock);
     uint32_t owner = a->token;
     int off = !a->token || ticks() - a->heartbeat > 5000000000ull, busy = a->pending || a->x.active;
-    if (status_request) {
+    if (status_request && op == 5) {
+        uint64_t done = 0, size = 0;
+        int started = pt_export_progress(a->export, &done, &size);
+        snprintf(message, sizeof message, "export %d %llu %llu\n", started, (unsigned long long)done,
+                 (unsigned long long)size);
+    } else if (status_request) {
         uint64_t age = a->heartbeat ? (ticks() - a->heartbeat) / 1000000 : 0;
         snprintf(message, sizeof message, "agent=%s heartbeat_age_ms=%llu busy=%d job=%u version=%u\n",
                  a->token ? "registered" : "off", (unsigned long long)age, busy, a->id, a->version);

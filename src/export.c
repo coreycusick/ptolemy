@@ -240,3 +240,13 @@ int pt_export_complete(PtExport *e) {
     pthread_mutex_unlock(&e->lock);
     return done;
 }
+int pt_export_progress(PtExport *e, uint64_t *done, uint64_t *size) {
+    if (!e || !done || !size)
+        return 0;
+    pthread_mutex_lock(&e->lock);
+    int started = e->started;
+    *done = e->accepted;
+    *size = e->size;
+    pthread_mutex_unlock(&e->lock);
+    return started;
+}

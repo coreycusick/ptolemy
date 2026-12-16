@@ -22,6 +22,25 @@ static void put(uint8_t *p, uint32_t v) {
     p[2] = v >> 8;
     p[3] = v;
 }
+static void progress(int started, unsigned long long done, unsigned long long size) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un sa = {.sun_family = AF_UNIX};
+    strcpy(sa.sun_path, path);
+    assert(fd >= 0 && !connect(fd, (struct sockaddr *)&sa, sizeof sa));
+    uint8_t b[256] = {0};
+    memcpy(b, "PTA1", 4);
+    put(b + 4, 5);
+    assert(send(fd, b, 16, 0) == 16 && recv(fd, b, 16, MSG_WAITALL) == 16);
+    unsigned n = u32(b + 12);
+    assert(u32(b + 4) == 1 && !u32(b + 8) && n < sizeof b);
+    assert(recv(fd, b, n, MSG_WAITALL) == n);
+    b[n] = 0;
+    int s = -1;
+    unsigned long long d = 0, z = 0;
+    assert(sscanf((char *)b, "export %d %llu %llu", &s, &d, &z) == 3);
+    assert(s == started && d == done && z == size);
+    close(fd);
+}
 typedef struct {
     int status, hangup;
 } Client;
@@ -77,6 +96,7 @@ int main(void) {
     snprintf(path, sizeof path, "%s/control", directory);
     PtAgent *a = pt_agent_open(path);
     assert(a);
+    progress(0, 0, 0);
     uint32_t token;
     assert(!pt_agent_register_caps(a, 2, PTA_CAP_EXPORT | PTA_CAP_POINTER, &token));
     assert(!pt_agent_capabilities(a, NULL));
@@ -95,7 +115,9 @@ int main(void) {
         unsigned id = pull(a, token);
         assert(words == 2 && pt_agent_export_begin(a, token, id + 1, 5) == PTA_DENIED);
         assert(!pt_agent_export_begin(a, token, id, 5));
+        progress(1, 0, 5);
         assert(!pt_agent_export_chunk(a, token, id, 0, "hello", 5));
+        progress(1, 5, 5);
         if (cancel) {
             pthread_join(thread, NULL);
             usleep(100000);

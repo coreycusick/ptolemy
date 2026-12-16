@@ -15,4 +15,6 @@ int pt_export_commit(PtExport *, const uint8_t sha[32]);
 void pt_export_cancel(PtExport *);
 void pt_export_service(PtExport *);
 int pt_export_complete(PtExport *);
+/* Snapshot of the stream accepted from the guest. Returns 1 once BEGIN has arrived. */
+int pt_export_progress(PtExport *, uint64_t *done, uint64_t *size);
 #endif
