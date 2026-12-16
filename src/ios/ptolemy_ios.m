@@ -565,26 +565,26 @@ static CGRect body_inner(CGRect r, const Skin *k, BOOL hingeTop) {
 static UIBezierPath *clamshell_path(CGRect r, BOOL hingeTop) {
     UIBezierPath *p = [UIBezierPath bezierPath];
     if (hingeTop) {
-        [p moveToPoint:CGPointMake(0.10, 0)];
-        [p addCurveToPoint:CGPointMake(0.055, 0.04) controlPoint1:CGPointMake(0.08, 0) controlPoint2:CGPointMake(0.065, 0.018)];
-        [p addCurveToPoint:CGPointMake(0.005, 0.63) controlPoint1:CGPointMake(0.02, 0.16) controlPoint2:CGPointMake(0, 0.41)];
-        [p addCurveToPoint:CGPointMake(0.09, 1) controlPoint1:CGPointMake(0, 0.87) controlPoint2:CGPointMake(0.025, 1)];
-        [p addCurveToPoint:CGPointMake(0.5, 1) controlPoint1:CGPointMake(0.23, 1) controlPoint2:CGPointMake(0.38, 1)];
-        [p addCurveToPoint:CGPointMake(0.91, 1) controlPoint1:CGPointMake(0.62, 1) controlPoint2:CGPointMake(0.77, 1)];
-        [p addCurveToPoint:CGPointMake(0.995, 0.63) controlPoint1:CGPointMake(0.975, 1) controlPoint2:CGPointMake(1, 0.87)];
-        [p addCurveToPoint:CGPointMake(0.945, 0.04) controlPoint1:CGPointMake(1, 0.41) controlPoint2:CGPointMake(0.98, 0.16)];
-        [p addCurveToPoint:CGPointMake(0.90, 0) controlPoint1:CGPointMake(0.935, 0.018) controlPoint2:CGPointMake(0.92, 0)];
+        [p moveToPoint:CGPointMake(0.11, 0)];
+        [p addCurveToPoint:CGPointMake(0.06, 0.05) controlPoint1:CGPointMake(0.087, 0) controlPoint2:CGPointMake(0.072, 0.022)];
+        [p addCurveToPoint:CGPointMake(0.005, 0.59) controlPoint1:CGPointMake(0.025, 0.16) controlPoint2:CGPointMake(0, 0.39)];
+        [p addCurveToPoint:CGPointMake(0.15, 0.988) controlPoint1:CGPointMake(0, 0.84) controlPoint2:CGPointMake(0.035, 0.97)];
+        [p addCurveToPoint:CGPointMake(0.5, 1) controlPoint1:CGPointMake(0.26, 1) controlPoint2:CGPointMake(0.38, 1)];
+        [p addCurveToPoint:CGPointMake(0.85, 0.988) controlPoint1:CGPointMake(0.62, 1) controlPoint2:CGPointMake(0.74, 1)];
+        [p addCurveToPoint:CGPointMake(0.995, 0.59) controlPoint1:CGPointMake(0.965, 0.97) controlPoint2:CGPointMake(1, 0.84)];
+        [p addCurveToPoint:CGPointMake(0.94, 0.05) controlPoint1:CGPointMake(1, 0.39) controlPoint2:CGPointMake(0.975, 0.16)];
+        [p addCurveToPoint:CGPointMake(0.89, 0) controlPoint1:CGPointMake(0.928, 0.022) controlPoint2:CGPointMake(0.913, 0)];
     } else {
         [p moveToPoint:CGPointMake(0.5, 0)];
-        [p addCurveToPoint:CGPointMake(0.92, 0.005) controlPoint1:CGPointMake(0.69, 0) controlPoint2:CGPointMake(0.87, 0)];
-        [p addCurveToPoint:CGPointMake(0.995, 0.16) controlPoint1:CGPointMake(0.985, 0.015) controlPoint2:CGPointMake(1, 0.07)];
-        [p addCurveToPoint:CGPointMake(0.92, 0.955) controlPoint1:CGPointMake(1, 0.56) controlPoint2:CGPointMake(0.96, 0.83)];
-        [p addCurveToPoint:CGPointMake(0.90, 1) controlPoint1:CGPointMake(0.912, 0.99) controlPoint2:CGPointMake(0.912, 1)];
-        [p addLineToPoint:CGPointMake(0.10, 1)];
-        [p addCurveToPoint:CGPointMake(0.08, 0.955) controlPoint1:CGPointMake(0.088, 1) controlPoint2:CGPointMake(0.088, 0.99)];
-        [p addCurveToPoint:CGPointMake(0.005, 0.16) controlPoint1:CGPointMake(0.04, 0.83) controlPoint2:CGPointMake(0, 0.56)];
-        [p addCurveToPoint:CGPointMake(0.08, 0.005) controlPoint1:CGPointMake(0, 0.07) controlPoint2:CGPointMake(0.015, 0.015)];
-        [p addCurveToPoint:CGPointMake(0.5, 0) controlPoint1:CGPointMake(0.13, 0) controlPoint2:CGPointMake(0.31, 0)];
+        [p addCurveToPoint:CGPointMake(0.86, 0.012) controlPoint1:CGPointMake(0.67, 0) controlPoint2:CGPointMake(0.80, 0.002)];
+        [p addCurveToPoint:CGPointMake(0.995, 0.26) controlPoint1:CGPointMake(0.97, 0.035) controlPoint2:CGPointMake(1.005, 0.12)];
+        [p addCurveToPoint:CGPointMake(0.92, 0.92) controlPoint1:CGPointMake(1, 0.55) controlPoint2:CGPointMake(0.95, 0.81)];
+        [p addCurveToPoint:CGPointMake(0.89, 1) controlPoint1:CGPointMake(0.91, 0.97) controlPoint2:CGPointMake(0.90, 1)];
+        [p addLineToPoint:CGPointMake(0.11, 1)];
+        [p addCurveToPoint:CGPointMake(0.08, 0.92) controlPoint1:CGPointMake(0.10, 1) controlPoint2:CGPointMake(0.09, 0.97)];
+        [p addCurveToPoint:CGPointMake(0.005, 0.26) controlPoint1:CGPointMake(0.05, 0.81) controlPoint2:CGPointMake(0, 0.55)];
+        [p addCurveToPoint:CGPointMake(0.14, 0.012) controlPoint1:CGPointMake(-0.005, 0.12) controlPoint2:CGPointMake(0.03, 0.035)];
+        [p addCurveToPoint:CGPointMake(0.5, 0) controlPoint1:CGPointMake(0.20, 0.002) controlPoint2:CGPointMake(0.33, 0)];
     }
     [p closePath];
     [p applyTransform:CGAffineTransformMake(r.size.width, 0, 0, r.size.height, r.origin.x, r.origin.y)];
@@ -913,19 +913,21 @@ typedef struct {
     [super layoutSubviews];
     CGRect b = body_inner(self.bounds, self.skin, YES);
     CGFloat W = b.size.width, H = b.size.height;
-    CGFloat kw = W * (self.skin->clamshell ? 0.78 : 0.92), u = kw / 15;
+    BOOL ice = self.skin->clamshell;
+    CGFloat kw = W * (ice ? 0.89 : 0.92), u = kw / 15;
     CGFloat rows = 0.6 + 5; /* the function row is shorter */
-    if (u * rows > H * 0.6) {
+    if (!ice && u * rows > H * 0.6) {
         u = H * 0.6 / rows;
         kw = u * 15;
     }
-    CGFloat x0 = b.origin.x + (W - kw) / 2, y0 = b.origin.y + H * 0.06 + 4;
-    _keyboard = CGRectMake(x0 - u * 0.15, y0 - u * 0.15, kw + u * 0.3, u * rows + u * 0.3);
+    CGFloat rowHeight = ice ? fmin(u * 1.20, H * 0.68 / rows) : u;
+    CGFloat x0 = b.origin.x + (W - kw) / 2, y0 = b.origin.y + H * (ice ? 0.07 : 0.06) + 4;
+    _keyboard = CGRectMake(x0 - u * 0.15, y0 - u * 0.15, kw + u * 0.3, rowHeight * rows + u * 0.3);
     const KeyDef *all[] = {fnrow, row1, row2, row3, row4, row5};
     _n = 0;
     CGFloat y = y0;
     for (int r = 0; r < 6; r++) {
-        CGFloat h = r == 0 ? u * 0.6 : u, x = x0;
+        CGFloat h = r == 0 ? rowHeight * 0.6 : rowHeight, x = x0;
         for (const KeyDef *d = all[r]; d->label; d++) {
             CGRect cell = CGRectMake(x, y, d->w * u, h);
             x += d->w * u;
@@ -1024,7 +1026,7 @@ typedef struct {
     CGFloat hh = fmax(5, b.size.height * 0.025);
     if (sk->clamshell) {
         [rgb(0x758B89, 0.8) setFill];
-        UIRectFill(CGRectMake(in.origin.x + in.size.width * 0.10, 0, in.size.width * 0.80, fmax(1, hh * 0.15)));
+        UIRectFill(CGRectMake(in.origin.x + in.size.width * 0.11, 0, in.size.width * 0.78, fmax(1, hh * 0.15)));
         CGRect h = CGRectMake(CGRectGetMidX(in) - in.size.width * 0.31, 0, in.size.width * 0.62, hh * 1.2);
         const unsigned tube[] = {0x195878, 0x79CED9, 0xC0E7E3, 0x258BA9, 0x125C7E};
         const CGFloat stops[] = {0, 0.24, 0.42, 0.75, 1};
