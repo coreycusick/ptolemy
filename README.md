@@ -549,7 +549,7 @@ permission and the extended-addressing and increased-memory-limit entitlements (
 opens on a library of machines in its Documents folder (Files: On My iPhone > Ptolemy): each is a folder in
 `Machines/` with its `.sparsebundle` disk (the Mac's, as it is, or a blank one the library makes), `nvram.bin` and
 `machine.plist` (the disc inserted, whether to start from it, memory); `.iso`/`.cdr` discs in Documents are shared,
-and the library imports them from Files. A machine's Edit screen has the desktop's settings: disc and whether to start
+imported from Files on a machine's Edit screen or from its Disc menu. A machine's Edit screen has the desktop's settings: disc and whether to start
 from it, processor (G3 750, G4 7400, 7447A, 7455; one processor without the hypervisor), memory, graphics card (Radeon
 9700, 9000, 7500) and its memory, and the network (the user-mode NAT on the phone's connection, on or off; the Realtek
 card or Apple GMAC). The library shows whether JIT is on. Starting a machine without JIT warns first and offers to run it in the

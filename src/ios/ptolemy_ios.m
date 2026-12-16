@@ -3973,10 +3973,6 @@ static void launch(PTMachine *m) {
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
                                                                                            target:self
                                                                                            action:@selector(newMachine)];
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"opticaldisc"]
-                                                                            style:UIBarButtonItemStylePlain
-                                                                           target:self
-                                                                           action:@selector(importDisc)];
     _jit = jit_on();
     _jitTimer = [NSTimer scheduledTimerWithTimeInterval:1
                                                 repeats:YES
@@ -4048,8 +4044,8 @@ static void launch(PTMachine *m) {
     (void)tv;
     NSString *build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?";
     return s == 1 ? [NSString stringWithFormat:@"Tap a machine to start it, Edit for its disc, processor, graphics, memory "
-                                               @"and network. Add discs with the disc button, or copy them into Ptolemy's "
-                                               @"folder (Files: On My iPhone > Ptolemy).\n\nPtolemy build %@",
+                                               @"and network. Add discs from a machine's Edit screen (Disc > Import from Files), "
+                                               @"or copy them into Ptolemy's folder (Files: On My iPhone > Ptolemy).\n\nPtolemy build %@",
                                                build]
                   : nil;
 }
