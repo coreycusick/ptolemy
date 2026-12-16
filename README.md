@@ -556,7 +556,7 @@ toolbar has the on-screen keyboard, a menu (Screen: scaling - fit, whole multipl
 and the guest's screen size from the next start; change the disc, Send Files, Get Files, Install Ptolemy Tools, Shut Down, hide
 the toolbar, quit; both screen settings are also on the Edit screen), and on a big,
 near-square screen
-(an open iPhone Duo) a laptop button: the machine as a PowerBook G4 Titanium held open, its 1152 x 768 screen in the
+(an open iPhone Duo) a laptop button: held upright (portrait), the machine as a PowerBook G4 Titanium held open, its 1152 x 768 screen in the
 lid above the fold and a multi-touch keyboard (a tapped modifier holds for the next key) and trackpad with its button
 on the deck below. Adjust Screen (in the Screen and Laptop Skin menus) moves and resizes the screen anywhere over the skin (drag;
 a corner or a pinch resizes, keeping the image's shape), kept per machine; Screen in the Bezel puts it back. The

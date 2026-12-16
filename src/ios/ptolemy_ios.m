@@ -1410,7 +1410,9 @@ static BOOL big_screen(UIView *v) {
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect b = self.view.bounds;
-    BOOL big = big_screen(self.view), book = self.bookMode && big;
+    /* the laptop look only held upright, the fold across the screen (portrait); turned to landscape, the plain
+     * screen, and the laptop again when turned back */
+    BOOL big = big_screen(self.view), book = self.bookMode && big && b.size.height > b.size.width;
     self.bookButton.hidden = !big;
     self.keyboardButton.hidden = book; /* the deck has its keyboard */
     self.lid.hidden = self.deck.hidden = !book;
@@ -1705,7 +1707,7 @@ static BOOL big_screen(UIView *v) {
         return UIInterfaceOrientationMaskAllButUpsideDown;
     if (!big_screen(self.view))
         return UIInterfaceOrientationMaskLandscape;
-    return self.bookMode ? UIInterfaceOrientationMaskPortrait : UIInterfaceOrientationMaskAllButUpsideDown;
+    return UIInterfaceOrientationMaskAllButUpsideDown; /* laptop mode too: landscape shows the plain screen */
 }
 - (void)say:(NSString *)text {
     self.status.hidden = text == nil;
