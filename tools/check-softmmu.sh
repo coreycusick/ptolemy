@@ -4,7 +4,7 @@
 # software TLB instead of host mappings. Runs on AArch64 Linux and on macOS (Apple silicon).
 #   bare metal: sys1-3, sys7-9 must reproduce ref/sysN.bin (interpreter, JIT, JIT with PT_CHECK=1, a 256-entry TLB);
 #               sys4-6 must match the interpreter.
-#   user mode:  atom 7, loop 3, str 63 under PT_CHECK=1; the others the interpreter's exit code (a hash).
+#   user mode:  atom 7, loop 3 under PT_CHECK=1; the others the interpreter's exit code (a hash).
 # Test programs: tests/epicycle/bin (prebuilt; tools/build-epicycle-tests.sh rebuilds them with LLVM).
 set -u
 cd "$(dirname "$0")/.."
@@ -55,7 +55,6 @@ want() { # name expected-exit env...
 }
 want atom 7 X=1
 want loop 3 X=1
-want str 63 X=1
 same() { # name env...: JIT (PT_CHECK=1 and plain) against the interpreter
     t=$1
     shift
@@ -71,8 +70,16 @@ same ops2 X=1
 same fp X=1
 same fpa X=1
 same brl X=1
+same str X=1 # lswx/stswx: the interpreter's hash (63 for the GNU-built program; LLVM's differs)
 same vmsum PT_G4=1 PT_VMX_NEON=1 PT_VMX_MHADD=1
 same vmxops PT_G4=1 PT_VMX_NEON=1 PT_VMX_INT2=1
+echo "== time: membench (loads and stores), host mappings against the software TLB"
+if [ "$(uname -s)" = Linux ]; then
+    t0=$(date +%s.%N); $B/pt "$T/bin/membench.elf"; r0=$?; t1=$(date +%s.%N)
+    echo "  host mappings: $(echo "$t1 - $t0" | bc) s (exit $r0)"
+fi
+t0=$(date +%s.%N); PT_SOFTMMU=1 $B/pt "$T/bin/membench.elf"; r1=$?; t1=$(date +%s.%N)
+echo "  software TLB:  $(echo "$t1 - $t0" | bc) s (exit $r1)"
 echo "== stats (sys2: MMU on)"
 PT_SOFTMMU=1 PT_STATS=1 $B/pt -s "$T/bin/sys2.elf" 2>&1 > /dev/null | grep -E "softmmu|DSI" | tee "$B/stats.txt"
 echo "passed $pass, failed $fail"

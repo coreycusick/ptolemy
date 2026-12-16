@@ -17,3 +17,5 @@ done
 for t in atom loop ops2 fp fpa str brl vmsum vmxops; do
     $CC --target=powerpc-unknown-linux-gnu -mcpu=7450 -nostdlib -static -fuse-ld=lld -o bin/$t.elf $t.S
 done
+$CC --target=powerpc-unknown-linux-gnu -mcpu=750 -O2 -ffreestanding -nostdlib -static -fuse-ld=lld -fno-builtin \
+    -o bin/membench.elf membench.c
