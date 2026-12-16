@@ -1050,9 +1050,20 @@ static BOOL big_screen(UIView *v) {
 @property(nonatomic, strong) UIStackView *barStack;
 @property(nonatomic, strong) UIButton *keyboardButton, *bookButton, *menuButton;
 @property(nonatomic) BOOL bookMode;
+@property(nonatomic) CGRect customScreen; /* laptop mode: the screen where the user put it, as fractions of the
+                                             view; CGRectNull: in the lid's bezel */
+@property(nonatomic, copy) void (^screenChanged)(CGRect fractions); /* Done in Adjust Screen (CGRectNull: reset) */
 - (void)toast:(NSString *)text seconds:(double)seconds;
+- (void)beginScreenEdit;
+- (void)resetScreen;
 @end
-@implementation PTViewController
+@implementation PTViewController {
+    UIView *_editOverlay;
+    CAShapeLayer *_editFrame, *_editHandles;
+    UIStackView *_editBar;
+    CGRect _editStart;
+    int _editCorner;
+}
 - (UIButton *)barButton:(NSString *)symbol action:(SEL)action {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     UIImageSymbolConfiguration *c = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightMedium];
@@ -1164,6 +1175,19 @@ static BOOL big_screen(UIView *v) {
     four.numberOfTouchesRequired = 4;
     [root addGestureRecognizer:four];
     self.bookMode = [NSUserDefaults.standardUserDefaults boolForKey:@"PTBookMode"];
+    self.customScreen = CGRectNull;
+}
+- (CGRect)fromFractions:(CGRect)f {
+    CGRect b = self.view.bounds;
+    return CGRectMake(round(b.origin.x + f.origin.x * b.size.width), round(b.origin.y + f.origin.y * b.size.height),
+                      round(f.size.width * b.size.width), round(f.size.height * b.size.height));
+}
+- (CGRect)toFractions:(CGRect)r {
+    CGRect b = self.view.bounds;
+    if (b.size.width <= 0 || b.size.height <= 0)
+        return CGRectNull;
+    return CGRectMake(r.origin.x / b.size.width, r.origin.y / b.size.height, r.size.width / b.size.width,
+                      r.size.height / b.size.height);
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -1177,7 +1201,7 @@ static BOOL big_screen(UIView *v) {
         CGFloat half = floor(b.size.height / 2); /* the fold */
         self.lid.frame = CGRectMake(0, 0, b.size.width, half);
         self.deck.frame = CGRectMake(0, half, b.size.width, b.size.height - half);
-        self.metalView.frame = self.lid.screenRect;
+        self.metalView.frame = CGRectIsNull(self.customScreen) ? self.lid.screenRect : [self fromFractions:self.customScreen];
         [self.lid setNeedsDisplay];
         self.barStack.axis = UILayoutConstraintAxisHorizontal;
     } else {
@@ -1194,6 +1218,154 @@ static BOOL big_screen(UIView *v) {
         f = CGRectMake(b.size.width - s.width - 12 - safe.right, b.size.height - s.height - 12 - safe.bottom, s.width, s.height);
     self.bar.frame = f;
     [self.view bringSubviewToFront:self.bar];
+    if (_editOverlay) {
+        _editOverlay.frame = b;
+        [self.view bringSubviewToFront:_editOverlay];
+        [self layoutEditOverlay];
+    }
+}
+
+/* Adjust Screen (laptop mode): the screen can go anywhere over the skin. One finger moves it, or from a corner resizes
+ * it; a pinch scales it. Its shape stays the guest image's, so nothing is letterboxed. The guest gets no input
+ * meanwhile. */
+- (void)beginScreenEdit {
+    if (_editOverlay)
+        return;
+    if (!(self.bookMode && big_screen(self.view))) {
+        [self toast:@"Adjust Screen is for the laptop look: tap the laptop button first" seconds:3];
+        return;
+    }
+    if (CGRectIsNull(self.customScreen))
+        self.customScreen = [self toFractions:self.metalView.frame];
+    UIView *o = [[UIView alloc] initWithFrame:self.view.bounds];
+    o.backgroundColor = [UIColor colorWithWhite:0 alpha:0.15];
+    _editFrame = [CAShapeLayer layer];
+    _editFrame.strokeColor = UIColor.systemYellowColor.CGColor;
+    _editFrame.fillColor = UIColor.clearColor.CGColor;
+    _editFrame.lineWidth = 2;
+    _editFrame.lineDashPattern = @[ @8, @5 ];
+    [o.layer addSublayer:_editFrame];
+    _editHandles = [CAShapeLayer layer];
+    _editHandles.fillColor = UIColor.systemYellowColor.CGColor;
+    [o.layer addSublayer:_editHandles];
+    UIButton *reset = [UIButton buttonWithType:UIButtonTypeSystem], *done = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *c1 = [UIButtonConfiguration grayButtonConfiguration], *c2 = [UIButtonConfiguration filledButtonConfiguration];
+    c1.title = @"Reset";
+    c2.title = @"Done";
+    reset.configuration = c1;
+    done.configuration = c2;
+    [reset addTarget:self action:@selector(resetScreen) forControlEvents:UIControlEventTouchUpInside];
+    [done addTarget:self action:@selector(endScreenEdit) forControlEvents:UIControlEventTouchUpInside];
+    UILabel *hint = [UILabel new];
+    hint.text = @"Drag to move \u00B7 drag a corner or pinch to resize";
+    hint.textColor = UIColor.whiteColor;
+    hint.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    _editBar = [[UIStackView alloc] initWithArrangedSubviews:@[ hint, reset, done ]];
+    _editBar.spacing = 12;
+    _editBar.alignment = UIStackViewAlignmentCenter;
+    _editBar.layoutMargins = UIEdgeInsetsMake(8, 14, 8, 8);
+    _editBar.layoutMarginsRelativeArrangement = YES;
+    _editBar.backgroundColor = [UIColor colorWithWhite:0 alpha:0.75];
+    _editBar.layer.cornerRadius = 12;
+    [o addSubview:_editBar];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(editPan:)];
+    pan.maximumNumberOfTouches = 1;
+    UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(editPinch:)];
+    [o addGestureRecognizer:pan];
+    [o addGestureRecognizer:pinch];
+    _editOverlay = o;
+    [self.view addSubview:o];
+    self.bar.hidden = YES;
+    [self.view setNeedsLayout];
+}
+- (void)layoutEditOverlay {
+    CGRect r = self.metalView.frame;
+    _editFrame.path = [UIBezierPath bezierPathWithRect:CGRectInset(r, -1, -1)].CGPath;
+    UIBezierPath *h = [UIBezierPath bezierPath];
+    for (int i = 0; i < 4; i++) {
+        CGPoint c = CGPointMake(i & 1 ? CGRectGetMaxX(r) : CGRectGetMinX(r), i & 2 ? CGRectGetMaxY(r) : CGRectGetMinY(r));
+        [h appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c.x - 7, c.y - 7, 14, 14)]];
+    }
+    _editHandles.path = h.CGPath;
+    CGSize s = [_editBar systemLayoutSizeFittingSize:UILayoutFittingCompressedSize];
+    CGRect b = self.view.bounds;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    _editBar.frame = CGRectMake(floor((b.size.width - s.width) / 2), b.size.height - s.height - 16 - safe.bottom, s.width, s.height);
+}
+/* The guest image's shape: its width over its height. */
+- (CGFloat)screenAspect {
+    CGRect g = self.metalView.guestRect;
+    if (g.size.width > 0 && g.size.height > 0)
+        return g.size.width / g.size.height;
+    return self.lid.skin->aspect;
+}
+- (void)setScreenRect:(CGRect)r {
+    CGRect b = self.view.bounds;
+    CGFloat aspect = self.screenAspect;
+    r.size.width = fmin(fmax(r.size.width, 120), b.size.width);
+    r.size.height = r.size.width / aspect;
+    if (r.size.height > b.size.height) {
+        r.size.height = b.size.height;
+        r.size.width = r.size.height * aspect;
+    }
+    r.origin.x = fmin(fmax(r.origin.x, 0), b.size.width - r.size.width);
+    r.origin.y = fmin(fmax(r.origin.y, 0), b.size.height - r.size.height);
+    self.customScreen = [self toFractions:r];
+    [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
+}
+- (void)editPan:(UIPanGestureRecognizer *)g {
+    CGPoint p = [g locationInView:self.view], t = [g translationInView:self.view];
+    if (g.state == UIGestureRecognizerStateBegan) {
+        _editStart = self.metalView.frame;
+        _editCorner = -1;
+        for (int i = 0; i < 4; i++) {
+            CGPoint c = CGPointMake(i & 1 ? CGRectGetMaxX(_editStart) : CGRectGetMinX(_editStart),
+                                    i & 2 ? CGRectGetMaxY(_editStart) : CGRectGetMinY(_editStart));
+            CGPoint start = CGPointMake(p.x - t.x, p.y - t.y);
+            if (hypot(start.x - c.x, start.y - c.y) < 36)
+                _editCorner = i;
+        }
+        return;
+    }
+    if (g.state != UIGestureRecognizerStateChanged)
+        return;
+    CGRect r = _editStart;
+    if (_editCorner < 0) {
+        r.origin.x += t.x;
+        r.origin.y += t.y;
+    } else { /* the opposite corner stays */
+        int i = _editCorner;
+        CGPoint anchor = CGPointMake(i & 1 ? CGRectGetMinX(r) : CGRectGetMaxX(r), i & 2 ? CGRectGetMinY(r) : CGRectGetMaxY(r));
+        CGFloat w = fmax(120, fabs(p.x - anchor.x)), h = w / self.screenAspect;
+        r = CGRectMake(i & 1 ? anchor.x : anchor.x - w, i & 2 ? anchor.y : anchor.y - h, w, h);
+    }
+    [self setScreenRect:r];
+}
+- (void)editPinch:(UIPinchGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan)
+        _editStart = self.metalView.frame;
+    if (g.state != UIGestureRecognizerStateChanged)
+        return;
+    CGFloat w = _editStart.size.width * g.scale, h = w / self.screenAspect;
+    [self setScreenRect:CGRectMake(CGRectGetMidX(_editStart) - w / 2, CGRectGetMidY(_editStart) - h / 2, w, h)];
+}
+- (void)resetScreen {
+    self.customScreen = CGRectNull;
+    [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
+    if (!_editOverlay && self.screenChanged)
+        self.screenChanged(CGRectNull);
+}
+- (void)endScreenEdit {
+    [_editOverlay removeFromSuperview];
+    _editOverlay = nil;
+    self.bar.hidden = NO;
+    self.bar.alpha = 1;
+    if (self.screenChanged)
+        self.screenChanged(self.customScreen);
+    [self.view setNeedsLayout];
+    [self.metalView becomeFirstResponder];
 }
 - (void)toggleKeyboard {
     [self.metalView keyboard:nil];
@@ -2310,6 +2482,23 @@ static NSArray<UIMenuElement *> *skin_menu_items(void) {
         x.state = k == now ? UIMenuElementStateOn : UIMenuElementStateOff;
         [items addObject:x];
     }
+    UIAction *adjust = [UIAction actionWithTitle:@"Adjust Screen\u2026"
+                                           image:[UIImage systemImageNamed:@"rectangle.dashed"]
+                                      identifier:nil
+                                         handler:^(UIAction *a) {
+                                             (void)a;
+                                             [controller beginScreenEdit];
+                                         }];
+    UIAction *reset = [UIAction actionWithTitle:@"Screen in the Bezel"
+                                          image:[UIImage systemImageNamed:@"arrow.uturn.backward"]
+                                     identifier:nil
+                                        handler:^(UIAction *a) {
+                                            (void)a;
+                                            [controller resetScreen];
+                                        }];
+    if (CGRectIsNull(controller.customScreen))
+        reset.attributes = UIMenuElementAttributesDisabled;
+    [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[ adjust, reset ]]];
     return items;
 }
 
@@ -2521,6 +2710,19 @@ static void launch(PTMachine *m) {
     controller.lid.label = m.lidLabel;
     controller.lid.skin = m.skin;
     controller.deck.skin = m.skin;
+    NSString *place = m.settings[@"lid-screen"];
+    if (place.length) {
+        CGRect f = CGRectFromString(place);
+        if (f.size.width > 0.05 && f.size.height > 0.05)
+            controller.customScreen = f;
+    }
+    controller.screenChanged = ^(CGRect f) {
+        if (CGRectIsNull(f))
+            [m.settings removeObjectForKey:@"lid-screen"];
+        else
+            m.settings[@"lid-screen"] = NSStringFromCGRect(f);
+        [m save];
+    };
     [UIView transitionWithView:main_window
                       duration:0.3
                        options:UIViewAnimationOptionTransitionCrossDissolve
