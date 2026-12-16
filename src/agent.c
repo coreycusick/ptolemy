@@ -487,13 +487,23 @@ static void *serve(void *opaque) {
     a->export = NULL;
     return NULL;
 }
-/* Creates the agent's Unix socket at an absolute, private path and the thread that accepts clients. */
+/* The iOS window uses a short relative socket path because the container path can exceed sun_path. Accept only
+ * the generated per-process path when explicitly opted in; the private parent checks still apply below. */
 PtAgent *pt_agent_open(const char *path) {
     struct sockaddr_un address = {.sun_family = AF_UNIX};
     struct stat st;
-    if (!path || path[0] != '/' || strlen(path) >= sizeof address.sun_path) {
+    if (!path || strlen(path) >= sizeof address.sun_path) {
         errno = EINVAL;
         return NULL;
+    }
+    if (path[0] != '/') {
+        const char *home = getenv("PT_AGENT_HOME");
+        char expected[sizeof address.sun_path];
+        snprintf(expected, sizeof expected, "./.ptolemy-agent/window.%d", (int)getpid());
+        if (!home || strcmp(home, ".") || strcmp(path, expected)) {
+            errno = EINVAL;
+            return NULL;
+        }
     }
     char parent[sizeof address.sun_path];
     strcpy(parent, path);

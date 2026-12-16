@@ -4,7 +4,10 @@
 #include <assert.h>
 #include <sys/xattr.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
+#include <fcntl.h>
+#include <errno.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -90,7 +93,34 @@ static unsigned pull(PtAgent *a, uint32_t t) {
     }
     abort();
 }
+/* iOS uses the per-process relative path to fit the Unix socket limit. Other relative paths remain invalid. */
+static void relative_socket(void) {
+    char tmp[] = "/private/tmp/pt-r1-relative.XXXXXX";
+    int cwd = open(".", O_RDONLY);
+    const char *old = getenv("PT_AGENT_HOME");
+    char *saved = old ? strdup(old) : NULL;
+    assert(cwd >= 0 && mkdtemp(tmp) && !chdir(tmp));
+    assert(!mkdir(".ptolemy-agent", 0700));
+    snprintf(path, sizeof path, "./.ptolemy-agent/window.%d", (int)getpid());
+    unsetenv("PT_AGENT_HOME");
+    assert(!pt_agent_open(path) && errno == EINVAL);
+    assert(!setenv("PT_AGENT_HOME", ".", 1));
+    assert(!pt_agent_open("./.ptolemy-agent/../window") && errno == EINVAL);
+    PtAgent *a = pt_agent_open(path);
+    assert(a);
+    progress(0, 0, 0);
+    pt_agent_close(a);
+    assert(!rmdir(".ptolemy-agent") && !fchdir(cwd));
+    close(cwd);
+    assert(!rmdir(tmp));
+    if (saved) {
+        assert(!setenv("PT_AGENT_HOME", saved, 1));
+        free(saved);
+    } else
+        unsetenv("PT_AGENT_HOME");
+}
 int main(void) {
+    relative_socket();
     strcpy(directory, "/private/tmp/pt-r1-agent.XXXXXX");
     assert(mkdtemp(directory));
     snprintf(path, sizeof path, "%s/control", directory);

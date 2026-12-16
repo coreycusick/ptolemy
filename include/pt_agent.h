@@ -88,7 +88,8 @@ typedef struct {
 int pt_agent_pointer(PtAgent *, uint32_t token, const uint8_t wire[24]);
 int pt_agent_pointer_read(PtAgent *, PtGuestPointer *);
 unsigned pt_agent_capabilities(PtAgent *, uint32_t *session);
-/* Explicit development mode only. Parent directory must be owned and 0700.
+/* Parent directory must be owned and private. The iOS window may use its generated relative path when
+ * PT_AGENT_HOME is "." and the working directory stays fixed for the agent's lifetime.
  * Socket is 0600; same-host-user access, not a boundary against that user. */
 PtAgent *pt_agent_open(const char *socket_path);
 void pt_agent_close(PtAgent *);
