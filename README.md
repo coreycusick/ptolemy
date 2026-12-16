@@ -582,7 +582,9 @@ machine per launch or restarting in place (a guest restart ends the run; open th
 On a phone, JIT comes from a debugger: install the `.ipa` with a sideloading tool that signs it with your own
 account (SideStore, AltStore), then enable JIT for it with StikDebug; the app waits ("Waiting for JIT") until a
 debugger has attached. On iOS 26 with TXM (A15-class phones and later) a debugged app still may not make its own
-pages executable, so StikDebug must run the script `universal.js` for Ptolemy: the engine asks it (`brk #0xf00d`,
+pages executable (mprotect may even answer RX, and the kernel kill the process when the code runs), so on a TXM
+phone (StikDebug's rule: iOS 26 on iPhone15,2 and later, iOS 27 everywhere; `PT_JIT_TXM=0/1` decides instead)
+StikDebug must run the script `universal.js` for Ptolemy: the engine asks it at once (`brk #0xf00d`,
 x16 = 1) for its code region, writes through a second, writable mapping of that region, checks that code runs, and
 detaches the debugger (x16 = 0; `PT_JIT_DETACH=0` keeps it attached), since the software MMU raises signals the
 debugger would otherwise stop on.

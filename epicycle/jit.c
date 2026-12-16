@@ -245,6 +245,37 @@ int pt_jit_debugged(void) {
     return csops(getpid(), 0 /* CS_OPS_STATUS */, &f, sizeof f) == 0 && (f & 0x10000000u);
 }
 #define PT_JIT_TXM 1
+#include <sys/sysctl.h>
+#include <sys/utsname.h>
+/* TXM, by StikDebug's rule (ProcessInfo+TXM.swift): iOS 27 on all but iPad8,11/12; iOS 26 on iPhone15,2 (iPad14,5)
+ * and later. There mprotect may answer RX and the kernel still kill the process when the code runs, so the
+ * debugger's region is asked for at once. PT_JIT_TXM=0/1 decides instead. */
+static int pt_jit_txm(void) {
+    const char *o = getenv("PT_JIT_TXM");
+    if (o && *o)
+        return atoi(o) != 0;
+    char ver[32] = {0};
+    size_t len = sizeof ver - 1;
+    int major = sysctlbyname("kern.osproductversion", ver, &len, NULL, 0) ? 0 : atoi(ver);
+    struct utsname u;
+    if (uname(&u))
+        return major >= 27;
+    const char *m = u.machine;
+    int txm = 0;
+    if (major >= 27)
+        txm = strcmp(m, "iPad8,11") && strcmp(m, "iPad8,12");
+    else if (major == 26) {
+        int ipad = !strncmp(m, "iPad", 4), a = 0, b = 0;
+        if (sscanf(m + (ipad ? 4 : 6), "%d,%d", &a, &b) == 2) {
+            double div = 1;
+            for (int k = b; k > 0; k /= 10)
+                div *= 10;
+            txm = a + b / div >= (ipad ? 14.5 : 14.2);
+        }
+    }
+    fprintf(stderr, "ptolemy: TXM %s (iOS %s, %s)\n", txm ? "yes" : "no", ver, m);
+    return txm;
+}
 #endif
 #ifdef PT_JIT_TXM
 /* The new code mapping answers: mov w0, #42; ret, run at the execute address. */
@@ -272,13 +303,17 @@ static uint32_t *mirror_alloc(size_t n) {
         fprintf(stderr, "ptolemy: JIT code mirror: vm_remap %d\n", (int)k);
         return MAP_FAILED;
     }
-    if (mprotect((void *)rx, n, PROT_READ | PROT_EXEC) == 0) {
+    int txm = 0; /* TXM and a debugger: its region at once, mprotect not tried */
+#ifdef PT_JIT_TXM
+    txm = pt_jit_debugged() && pt_jit_txm();
+#endif
+    if (!txm && mprotect((void *)rx, n, PROT_READ | PROT_EXEC) == 0) {
         jit_delta = (int64_t)rx - (int64_t)(uintptr_t)rw;
         fprintf(stderr, "ptolemy: JIT code written at %p, run at %p\n", rw, (void *)rx);
         return rw;
     }
 #ifdef PT_JIT_TXM
-    int e = errno;
+    int e = txm ? 0 : errno;
     vm_deallocate(mach_task_self(), rx, n);
     munmap(rw, n);
     if (!pt_jit_debugged()) {
@@ -288,9 +323,9 @@ static uint32_t *mirror_alloc(size_t n) {
         return MAP_FAILED;
     }
     fprintf(stderr,
-            "ptolemy: execute permission refused (%s) though JIT is on: TXM. Asking the debugger (StikDebug, "
-            "universal.js) for %zu MiB of JIT code; this takes a few seconds.\n",
-            strerror(e), n >> 20);
+            "ptolemy: %s%s%s: asking the debugger (StikDebug, universal.js) for %zu MiB of JIT code; this takes a few "
+            "seconds.\n",
+            txm ? "TXM" : "execute permission refused (", txm ? "" : strerror(e), txm ? "" : ") though JIT is on", n >> 20);
     fflush(stderr);
     void *x = pt_jit26_prepare(NULL, n);
     if (!x) {
