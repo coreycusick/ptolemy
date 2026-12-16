@@ -111,6 +111,14 @@ cat > "$APP/Info.plist" <<PLIST
 			</dict></array>
 		</dict>
 	</dict>
+	<key>CFBundleIcons</key><dict><key>CFBundlePrimaryIcon</key><dict>
+		<key>CFBundleIconFiles</key><array><string>AppIcon60x60</string></array>
+		<key>CFBundleIconName</key><string>AppIcon</string>
+	</dict></dict>
+	<key>CFBundleIcons~ipad</key><dict><key>CFBundlePrimaryIcon</key><dict>
+		<key>CFBundleIconFiles</key><array><string>AppIcon60x60</string><string>AppIcon76x76</string></array>
+		<key>CFBundleIconName</key><string>AppIcon</string>
+	</dict></dict>
 	<key>UIFileSharingEnabled</key><true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key><true/>
 	<key>UIBackgroundModes</key><array><string>audio</string></array>
@@ -118,6 +126,24 @@ cat > "$APP/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+# The icon: ios/AppIcon-1024.png (Ptolemy's own, assets/app-icon-macos-1024.png made full-bleed), compiled into an
+# asset catalog by actool; the sizes iOS asks for are also loose files beside it (CFBundleIconFiles), should actool
+# not run.
+ICON=ios/AppIcon-1024.png
+if [ -f "$ICON" ]; then
+    XC="$B/icon/Assets.xcassets"
+    rm -rf "$B/icon" && mkdir -p "$XC/AppIcon.appiconset"
+    cp "$ICON" "$XC/AppIcon.appiconset/AppIcon-1024.png"
+    printf '{"images":[{"filename":"AppIcon-1024.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}\n' \
+        > "$XC/AppIcon.appiconset/Contents.json"
+    printf '{"info":{"author":"xcode","version":1}}\n' > "$XC/Contents.json"
+    xcrun actool "$XC" --compile "$APP" --platform "$SDK" --minimum-deployment-target 18.0 --app-icon AppIcon \
+        --target-device iphone --target-device ipad --output-partial-info-plist "$B/icon/partial.plist" >/dev/null ||
+        echo "warning: actool failed: the loose icon files only" >&2
+    for spec in 120:AppIcon60x60@2x 180:AppIcon60x60@3x 152:AppIcon76x76@2x~ipad 167:AppIcon83.5x83.5@2x~ipad; do
+        sips -z "${spec%%:*}" "${spec%%:*}" "$ICON" --out "$APP/${spec#*:}.png" >/dev/null
+    done
+fi
 ROM=${PT_IOS_ROM:-/Applications/Ptolemy.app/Contents/Resources/openbios-ppc}
 if [ -f "$ROM" ]; then cp -X "$ROM" "$APP/openbios-ppc"; else echo "warning: no firmware at $ROM (PT_IOS_ROM): the app will say so" >&2; fi
 # Ptolemy Tools: the desktop's PtolemyTools.dmg as a disc the app puts in the drive (Install Ptolemy Tools): an HFS+ and

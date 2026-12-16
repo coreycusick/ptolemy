@@ -499,7 +499,7 @@ that engine as `build/ptolemy-engine-softmmu`; one CPU, so not the Dual G4.
 ### iOS
 
 `sh build.sh --ios` (`tools/build-ios.sh`; `PT_IOS_SDK=iphonesimulator` for the Simulator) builds the same engine
-into an iOS app, `build/ios/<sdk>/Ptolemy.app` and `Ptolemy.ipa`: `src/ios/ptolemy_ios.m` takes the place of the
+into an iOS app (its icon `ios/AppIcon-1024.png`, Ptolemy's icon made full-bleed, through actool), `build/ios/<sdk>/Ptolemy.app` and `Ptolemy.ipa`: `src/ios/ptolemy_ios.m` takes the place of the
 Mac's window and launcher (a Metal view with the window's shaders; touch as the mouse, two-finger tap a right click,
 three-finger tap the on-screen keyboard; a hardware keyboard, mouse or trackpad as they are). JIT code is written
 through one mapping and runs from a second, read-execute one (`PT_JIT_MIRROR`, the default on iOS); the app needs JIT
