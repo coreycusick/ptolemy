@@ -210,8 +210,8 @@ the lab cannot check it because Unicorn has no FR.
 - x18 belongs to the register cache: fine on Linux and in the VM; a Darwin user-mode host (`PT_SOFTMMU`) leaves it
   out.
 - `PT_SOFTMMU` (work in progress, the `softmmu` branch): one CPU only; x24 and x25 leave the register cache for the
-  lookup (7 instructions and a taken branch per access on a hit; a miss saves 20 registers and the 32 vector
-  registers around a call); mftb and mfdec leave JIT code (the VM's counter path); icbi with DR=1 runs in the
+  lookup (7 instructions and a taken branch per access on a hit; a miss saves every register around a call, which
+  also does device accesses, through a scratch page; a vector store or dcbz to a device still faults); mftb and mfdec leave JIT code (the VM's counter path); icbi with DR=1 runs in the
   interpreter; `stwcx.` with two CPUs
   to a device or across a page aborts; on iOS the JIT's code memory still needs a mirrored mapping in place of
   `pthread_jit_write_protect_np`.

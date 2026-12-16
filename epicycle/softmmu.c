@@ -9,7 +9,7 @@
 // tables alone.
 //
 // A miss calls jit.c's miss stub, which saves the JIT's registers and calls sm_miss(): an ordinary RAM page is filled
-// and the access goes on. Anything else - a device, ROM written, guarded memory, an access across a page, a page that
+// and the access goes on; a device access is done there and the access pointed at a scratch page. Anything else - a device, ROM written, guarded memory, an access across a page, a page that
 // does not translate - gets the poison base: the access faults in a 4 GiB PROT_NONE reservation, and the handler here
 // asks the board's guard (env_guard: guarded VRAM, the Voodoo's view) and retries, emulates the access through the
 // devices and skips it, or delivers the DSI as the stand's window handler does (jit_restore, ppc_mmu_fault, the JIT's
@@ -34,7 +34,7 @@
 extern int jit_softmmu;
 extern unsigned jit_sm_bits;
 extern unsigned long jit_mmio_n;
-extern uint64_t (*jit_sm_miss)(CPU *c, uint32_t ea, uint32_t info);
+extern uint64_t (*jit_sm_miss)(CPU *c, uint32_t ea, uint32_t info, const uint8_t *frame);
 
 typedef struct {
     uint32_t rtag, wtag;
@@ -55,7 +55,8 @@ typedef struct {
     } slot[NSLOT];
     int cur;
     uint64_t tick;
-    unsigned long fill, stub, emul, guard, dsi, flush, slot_hit, slot_miss;
+    unsigned long fill, stub, dev, emul, guard, dsi, flush, slot_hit, slot_miss;
+    _Alignas(16) uint8_t scratch[0x1000 + 32]; // a device access through the stub: the load's bytes, the store's sink
 } Sm;
 static Sm sms[2];
 static int nsm;
@@ -240,17 +241,44 @@ static uint64_t sm_fill(Sm *s, CPU *c, uint32_t ea, uint32_t ra, uint8_t *h, int
     s->fill++;
     return add;
 }
-/* The JIT's miss stub (jit.c): EA, info = size << 1 | store. The addend of a page filled now, or the poison base: the
- * access then faults and on_fault does the rest. Nothing guest-visible happens here but the PTE's R/C bits, which the
- * access sets anyway. */
-static uint64_t sm_miss(CPU *c, uint32_t ea, uint32_t info) {
+/* A register in the miss stub's frame (jit.c sm_stub_emit): x0-x30 (31: zeroes), q0-q31. */
+static const uint8_t *frame_x(const uint8_t *f, unsigned r) {
+    static const uint8_t zero[16];
+    return r == 31 ? zero : r == 30 ? f + 512 : f + 752 - 16 * (r / 2) + 8 * (r & 1);
+}
+static const uint8_t *frame_q(const uint8_t *f, unsigned n) {
+    return f + 480 - 32 * (n / 2) + 16 * (n & 1);
+}
+/* The JIT's miss stub (jit.c): EA, info = store | size << 1 | v << 8 | v known << 14 (v: the register a store's bytes
+ * are in, 32 + n for vector register n), the stub's frame. Returns the addend for the access:
+ *   - of the page, filled now (RAM);
+ *   - of the scratch page, after doing a device access here: a load reads the device's bytes from it, a store (from v)
+ *     writes into it harmlessly - the access then runs as usual, no fault;
+ *   - or the poison base: the access faults and on_fault does the rest (guarded memory, ROM written, an access across
+ *     a page, a DSI, a store whose bytes are not known here).
+ * Nothing guest-visible happens before the access but the PTE's R/C bits, which it sets anyway, and the device access
+ * itself, which it is. */
+static uint64_t sm_miss(CPU *c, uint32_t ea, uint32_t info, const uint8_t *frame) {
     Sm *s = &sms[0]; // ponytail: one CPU (sm_of when two run on this path)
-    int sz = (int)(info >> 1), st = info & 1, wr, g;
+    int sz = (int)(info >> 1 & 63), st = info & 1, wr, g;
     uint32_t ra;
     if ((ea & 0xFFF) + (uint32_t)sz > 0x1000 || sm_xlate(c, ea, st, &ra, &wr))
         return (uint64_t)(uintptr_t)poison;
     sm_lock();
     uint8_t *h = sm_host(c, ra, st, &g);
+    if (!h && !g && c->env_mmio && sz <= 16 && (!st || info >> 14 & 1)) { // a device
+        sm_unlock();
+        uint8_t *b = s->scratch + (ea & 0xFFF);
+        if (st) {
+            unsigned v = info >> 8 & 63;
+            memcpy(b, v >= 32 ? frame_q(frame, v - 32) : frame_x(frame, v), (size_t)sz); // STR's bytes: memory order
+        }
+        for (int k = 0; k < sz; k += 8) // 16 bytes as two 8-byte accesses, as hvf.c does
+            c->env_mmio(c, ra + (uint32_t)k, b + k, sz - k < 8 ? sz - k : 8, st);
+        jit_mmio_n++;
+        s->dev++;
+        return (uint64_t)(uintptr_t)s->scratch - (ea & ~0xFFFu);
+    }
     if (!h || (st && !wr)) {
         sm_unlock();
         return (uint64_t)(uintptr_t)poison;
@@ -512,8 +540,8 @@ void sm_stats(CPU *c) {
     if (!s)
         return;
     fprintf(stderr,
-            "softmmu: %u entries per table; fills %lu (by the stub %lu), emulated %lu, guarded %lu, DSI %lu, flushes %lu; "
-            "SR configurations reused %lu, new %lu\n",
-            sm_n(), s->fill, s->stub, s->emul, s->guard, s->dsi, s->flush, s->slot_hit, s->slot_miss);
-    s->fill = s->stub = s->emul = s->guard = s->dsi = s->slot_hit = s->slot_miss = 0;
+            "softmmu: %u entries per table; fills %lu (by the stub %lu), devices by the stub %lu, emulated %lu, guarded %lu, "
+            "DSI %lu, flushes %lu; SR configurations reused %lu, new %lu\n",
+            sm_n(), s->fill, s->stub, s->dev, s->emul, s->guard, s->dsi, s->flush, s->slot_hit, s->slot_miss);
+    s->fill = s->stub = s->dev = s->emul = s->guard = s->dsi = s->slot_hit = s->slot_miss = 0;
 }

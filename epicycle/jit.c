@@ -1020,15 +1020,17 @@ int jit_softmmu;
 unsigned jit_sm_bits = 12; // 2^bits entries per table (8 <= bits <= 20)
 /* The environment's fill of a miss (softmmu.c sm_miss): the addend for EA's page, or the poison base. NULL: no stub,
  * every miss faults. */
-uint64_t (*jit_sm_miss)(CPU *c, uint32_t ea, uint32_t info);
+uint64_t (*jit_sm_miss)(CPU *c, uint32_t ea, uint32_t info, const uint8_t *frame);
 static uint32_t *sm_stub; // saves the JIT's registers, calls jit_sm_miss (sm_stub_emit)
 enum {
     SMB = 24,
     SMT = 25
 };
 /* x24 = the host base for an access of sz bytes at the EA in w<e> (st: a store); the access is then [x24, w<e>, uxtw]
- * (or [x24 + EA]). Returns the base register: x24, or x28 without PT_SOFTMMU. */
-static int sm_base(int e, int sz, int st) {
+ * (or [x24 + EA]). v: the register a store takes its bytes from - 0..31 a GPR (31: zeroes), 32 + n the vector register
+ * n - so that the stub can do a device store itself; -1: none (such a store goes the fault's way). Returns the base
+ * register: x24, or x28 without PT_SOFTMMU. */
+static int sm_base(int e, int sz, int st, int v) {
     if (!jit_softmmu)
         return MEM;
     E(0xD3400000u | 12u << 16 | (12u + jit_sm_bits - 1) << 10 | (uint32_t)e << 5 | SMT); // ubfx x25, x<e>, #12, #bits
@@ -1042,46 +1044,48 @@ static int sm_base(int e, int sz, int st) {
         E(0xF85F8000u | MEM << 5 | SMB); // ldur x24, [x28, #-8]: the poison base
         return SMB;
     }
-    /* A miss: w24 = EA, x25 = the info word (size << 1 | store), into the stub, which returns past the word with the
-     * addend (or the poison base) in x24. Every other register stays as it was. */
+    /* A miss: w24 = EA, x25 = the info word (store | size << 1 | v << 8 | v known << 14), into the stub, which returns
+     * past the word with the addend (or the poison base, or a scratch page for a device access) in x24. Every other
+     * register stays as it was. */
     E(0x540000A0u | LS); // b.ls +20
     E(0x2A0003E0u | (uint32_t)e << 16 | SMB); // mov w24, w<e>
     E(0x10000040u | SMT); // adr x25, +8
     b_to(sm_stub);
-    E((uint32_t)sz << 1 | (uint32_t)!!st);
+    E((uint32_t)sz << 1 | (uint32_t)!!st | (v >= 0 ? (uint32_t)v << 8 | 1u << 14 : 0));
     return SMB;
 }
-/* The miss stub: every register the JIT may hold (x0-x18, x30, q0-q31) on the host stack, x0 = CPU, w1 = EA, w2 = the
- * info word at x25; x24 = jit_sm_miss(...); back to x25 + 4. x19-x29 are the callee's to keep. */
+/* The miss stub: every register (x0-x30, q0-q31) in a frame on the host stack - the environment reads a device store's
+ * bytes there (softmmu.c sm_frame_x/q) -, x0 = CPU, w1 = EA, w2 = the info word at x25, x3 = the frame;
+ * jit_sm_miss's result goes into x24's slot, everything comes back, and on at x25 + 4. Frame (768 bytes): q0..q31 from
+ * the bottom (q2k at 480 - 32k), x30 at 512, then x<2p>, x<2p+1> at 752 - 16p. */
 static void sm_stub_emit(void) {
     sm_stub = cp;
-    for (unsigned r = 0; r < 18; r += 2)
+    for (unsigned r = 0; r < 30; r += 2)
         E(0xA9800000u | 0x7Eu << 15 | (r + 1) << 10 | 31u << 5 | r); // stp x<r>, x<r+1>, [sp, #-16]!
-    E(0xA9800000u | 0x7Eu << 15 | 30u << 10 | 31u << 5 | 18); // stp x18, x30, [sp, #-16]!
-    E(0xA9800000u | 0x7Eu << 15 | 31u << 10 | 31u << 5 | SMT); // stp x25, xzr, [sp, #-16]!
+    E(0xA9800000u | 0x7Eu << 15 | 31u << 10 | 31u << 5 | 30); // stp x30, xzr, [sp, #-16]!
     for (unsigned q = 0; q < 32; q += 2)
         E(0xAD800000u | 0x7Eu << 15 | (q + 1) << 10 | 31u << 5 | q); // stp q<q>, q<q+1>, [sp, #-32]!
     E(0xAA0003E0u | (uint32_t)ENV << 16 | 0); // mov x0, x27
     E(0x2A0003E0u | (uint32_t)SMB << 16 | 1); // mov w1, w24
     ldrw(2, SMT, 0); // w2 = info
+    E(0x910003E3u); // mov x3, sp
     uint64_t f = (uint64_t)(uintptr_t)jit_sm_miss;
     E(0xD2800000u | (uint32_t)(f & 0xffff) << 5 | T0);
     for (unsigned h = 1; h < 4; h++)
         E(0xF2800000u | h << 21 | (uint32_t)(f >> 16 * h & 0xffff) << 5 | T0); // movz/movk x16, f
     E(0xD63F0000u | T0 << 5); // blr x16
-    E(0xAA0003E0u | 0u << 16 | SMB); // mov x24, x0
+    E(0xF9000000u | (560u / 8) << 10 | 31u << 5 | 0); // str x0, [sp, #560]: x24's slot (752 - 16 * 12)
     for (int q = 30; q >= 0; q -= 2)
         E(0xACC00000u | 2u << 15 | (uint32_t)(q + 1) << 10 | 31u << 5 | (uint32_t)q); // ldp q, q, [sp], #32
-    E(0xA8C00000u | 2u << 15 | 31u << 10 | 31u << 5 | SMT); // ldp x25, xzr, [sp], #16 (not x25 twice: unpredictable)
-    E(0xA8C00000u | 2u << 15 | 30u << 10 | 31u << 5 | 18); // ldp x18, x30, [sp], #16
-    for (int r = 16; r >= 0; r -= 2)
+    E(0xA8C00000u | 2u << 15 | 31u << 10 | 31u << 5 | 30); // ldp x30, xzr, [sp], #16
+    for (int r = 28; r >= 0; r -= 2)
         E(0xA8C00000u | 2u << 15 | (uint32_t)(r + 1) << 10 | 31u << 5 | (uint32_t)r); // ldp x<r>, x<r+1>, [sp], #16
     E(0x91001000u | SMT << 5 | SMT); // add x25, x25, #4
     E(0xD61F0000u | SMT << 5); // br x25
 }
 /* A load or store at [x28, w<ea>, uxtw]: guest memory from its base register. */
 static void ldst(uint32_t op, int t, int ea) {
-    int b = sm_base(ea, 1 << (op >> 30), !(op >> 22 & 1));
+    int b = sm_base(ea, 1 << (op >> 30), !(op >> 22 & 1), t);
     E(op | ea << 16 | (uint32_t)b << 5 | t);
 }
 // Address: zbase -> [x<base>, #off]; otherwise base = a register holding the 32-bit EA, access [x28, w<base>, uxtw].
@@ -1541,7 +1545,7 @@ fload(int sgl, int d,
         if (zbase)
             E(0xF9400000 | ea << 5 | T1);
         else
-            E(0xF8604800 | ea << 16 | (uint32_t)sm_base(ea, 8, 0) << 5 | T1);
+            E(0xF8604800 | ea << 16 | (uint32_t)sm_base(ea, 8, 0, -1) << 5 | T1);
         E(0xDAC00C00 | T1 << 5 | T1);
         fbits_store(d, T1);
         return;
@@ -1588,7 +1592,7 @@ static void fstore(int sgl, int s, int ea) { // stfs/stfd: stfs per Book I (bits
         if (zbase)
             E(0xF9000000 | ea << 5 | T1);
         else
-            E(0xF8204800 | ea << 16 | (uint32_t)sm_base(ea, 8, 1) << 5 | T1);
+            E(0xF8204800 | ea << 16 | (uint32_t)sm_base(ea, 8, 1, T1) << 5 | T1);
         return;
     }
     E(0xD3400000 | 52u << 16 | 62u << 10 | T1 << 5 | T2);
@@ -4150,7 +4154,8 @@ static int r_emit(uint32_t in, uint32_t pc, int probe) {
         }
         logi(ANDi, ANDw, T0, e, ~15u);
         if (!zbase)
-            E(0x8B204000 | T0 << 16 | (uint32_t)sm_base(T0, 16, !ld) << 5 | T0); // add x16, x28, w16, uxtw
+            E(0x8B204000 | T0 << 16 | (uint32_t)sm_base(T0, 16, !ld, -1) << 5 |
+              T0); // add x16, x28, w16, uxtw (a store's bytes are not ready at the lookup: a device store faults)
         /* One 16-byte access and a byte reversal through v15 (2 instructions; two 8-byte accesses, rev and the moves
          * between GPRs and the vector register took 6): a vector loop of dav1d's shape ran 26-29% faster (b6-c260,
          * vmx-prep fixture). A device access has no syndrome (ISV) then: hvf.c does an LDR/STR Q to a device as two
@@ -6091,7 +6096,7 @@ static int tr(uint32_t in, uint32_t pc) {
             uint32_t vo = OFF(vr) + 16u * D;
             logi(ANDi, ANDw, T0, e, ~15u);
             if (!zbase)
-                E(0x8B204000 | T0 << 16 | (uint32_t)sm_base(T0, 16, !(xo == 103 || xo == 359)) << 5 |
+                E(0x8B204000 | T0 << 16 | (uint32_t)sm_base(T0, 16, !(xo == 103 || xo == 359), -1) << 5 |
                   T0); // add x16, x28, w16, uxtw
             if (xo == 103 || xo == 359) {
                 E(0xF9400000 | T0 << 5 | T1);
@@ -6433,7 +6438,7 @@ static int tr(uint32_t in, uint32_t pc) {
                 ldrw(T1, ENV, OFF(reserve_val));
                 E(REVw | T1 << 5 | T1);
                 if (!zbase)
-                    E(0x8B204000 | T2 << 16 | (uint32_t)sm_base(T2, 4, 1) << 5 | T2); // add x30, x28, w30, uxtw
+                    E(0x8B204000 | T2 << 16 | (uint32_t)sm_base(T2, 4, 1, -1) << 5 | T2); // add x30, x28, w30, uxtw
                 E(0x88E0FC00 | T1 << 16 | T2 << 5 | T0); // casal w17, w16, [x30]: w17 = what was there
                 ldrw(T0, ENV, OFF(reserve_val));
                 E(REVw | T0 << 5 | T0);
@@ -6460,7 +6465,7 @@ static int tr(uint32_t in, uint32_t pc) {
         case 1014: { // dcbz: 32 zero bytes
             int e = ea_x(A, B);
             logi(ANDi, ANDw, T2, e, ~31u);
-            int db = zbase ? MEM : sm_base(T2, 32, 1); // one page: the four stores share the lookup
+            int db = zbase ? MEM : sm_base(T2, 32, 1, 31); // one page: the four stores share the lookup
             for (int k = 0; k < 4; k++) {
                 if (zbase)
                     E(0xF9000000 | (uint32_t)k << 10 | T2 << 5 | ZR); // str xzr, [x30, #8k]
@@ -7020,13 +7025,18 @@ static void init(CPU *c) {
         b_to(exit_common);
         enter = jit_vm_enter;
     } else {
-        buf = mmap(0, 64 << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | PT_MAP_JIT, -1, 0);
+        /* PT_JIT_CODE_MB (16..128, default 64; 128 with PT_SOFTMMU, whose blocks are larger - the VM's default): a
+         * direct b reaches +-128 MiB. */
+        int mb = getenv("PT_JIT_CODE_MB") ? atoi(getenv("PT_JIT_CODE_MB")) : jit_softmmu ? 128 : 64;
+        if (mb < 16 || mb > 128)
+            mb = 64;
+        buf = mmap(0, (size_t)mb << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | PT_MAP_JIT, -1, 0);
         jit_write(1);
         if (buf == MAP_FAILED) {
             perror("jit mmap");
             exit(1);
         }
-        bufend = buf + (64 << 20) / 4;
+        bufend = buf + ((size_t)mb << 20) / 4;
         cp = jit_tramp = buf;
         E(0xA9800000 | (uint32_t)(-20 & 0x7f) << 15 | 30u << 10 | 31u << 5 | 29); // stp x29,x30,[sp,#-160]!
         for (int i = 0; i < 5; i++)
