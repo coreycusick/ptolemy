@@ -34,7 +34,7 @@
 <tr>
 <td align="center"><img src="assets/ios/laptop-titanium.jpg" alt="Laptop mode on the iPhone Duo, Titanium skin" width="200"><br><sub>Laptop mode: Titanium</sub></td>
 <td align="center"><img src="assets/ios/laptop-black.jpg" alt="Laptop mode, Black skin, Mac OS X starting" width="200"><br><sub>Laptop mode: Black</sub></td>
-<td align="center"><img src="assets/ios/laptop-clamshell.jpg" alt="Laptop mode, Clamshell skin" width="200"><br><sub>Laptop mode: Clamshell</sub></td>
+<td align="center"><img src="assets/ios/laptop-clamshell.jpg" alt="Laptop mode, Clamshell skin, the Mac OS X installer" width="200"><br><sub>Laptop mode: Clamshell, the installer</sub></td>
 <td align="center"><img src="assets/ios/toolbar-menu.jpg" alt="The machine's menu: Screen, Laptop Skin, Disc, Send and Get Files, Tools, Shut Down" width="200"><br><sub>The machine's menu</sub></td>
 </tr>
 </table>
