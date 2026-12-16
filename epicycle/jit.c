@@ -1017,7 +1017,11 @@ static int ea_x(int a, int b) {
  * access faults in a 4 GiB PROT_NONE reservation and the environment fills the entry and retries, emulates a device or
  * a page-crossing access, or delivers the DSI (softmmu.c). */
 int jit_softmmu;
-unsigned jit_sm_bits = 12; // 2^bits entries per mode (8 <= bits <= 20)
+unsigned jit_sm_bits = 12; // 2^bits entries per table (8 <= bits <= 20)
+/* The environment's fill of a miss (softmmu.c sm_miss): the addend for EA's page, or the poison base. NULL: no stub,
+ * every miss faults. */
+uint64_t (*jit_sm_miss)(CPU *c, uint32_t ea, uint32_t info);
+static uint32_t *sm_stub; // saves the JIT's registers, calls jit_sm_miss (sm_stub_emit)
 enum {
     SMB = 24,
     SMT = 25
@@ -1033,9 +1037,47 @@ static int sm_base(int e, int sz, int st) {
     ldrw(SMT, SMT, st ? 4 : 0); // w25 = tag
     E(0x4B000000u | SMT << 16 | (uint32_t)e << 5 | SMT); // sub w25, w<e>, w25
     E(0x7100001Fu | (uint32_t)(4096 - sz) << 10 | SMT << 5); // cmp w25, #(4096 - sz)
-    E(0x54000040u | LS); // b.ls +8
-    E(0xF85F8000u | MEM << 5 | SMB); // ldur x24, [x28, #-8]: the poison base
+    if (!sm_stub) {
+        E(0x54000040u | LS); // b.ls +8
+        E(0xF85F8000u | MEM << 5 | SMB); // ldur x24, [x28, #-8]: the poison base
+        return SMB;
+    }
+    /* A miss: w24 = EA, x25 = the info word (size << 1 | store), into the stub, which returns past the word with the
+     * addend (or the poison base) in x24. Every other register stays as it was. */
+    E(0x540000A0u | LS); // b.ls +20
+    E(0x2A0003E0u | (uint32_t)e << 16 | SMB); // mov w24, w<e>
+    E(0x10000040u | SMT); // adr x25, +8
+    b_to(sm_stub);
+    E((uint32_t)sz << 1 | (uint32_t)!!st);
     return SMB;
+}
+/* The miss stub: every register the JIT may hold (x0-x18, x30, q0-q31) on the host stack, x0 = CPU, w1 = EA, w2 = the
+ * info word at x25; x24 = jit_sm_miss(...); back to x25 + 4. x19-x29 are the callee's to keep. */
+static void sm_stub_emit(void) {
+    sm_stub = cp;
+    for (unsigned r = 0; r < 18; r += 2)
+        E(0xA9800000u | 0x7Eu << 15 | (r + 1) << 10 | 31u << 5 | r); // stp x<r>, x<r+1>, [sp, #-16]!
+    E(0xA9800000u | 0x7Eu << 15 | 30u << 10 | 31u << 5 | 18); // stp x18, x30, [sp, #-16]!
+    E(0xA9800000u | 0x7Eu << 15 | 31u << 10 | 31u << 5 | SMT); // stp x25, xzr, [sp, #-16]!
+    for (unsigned q = 0; q < 32; q += 2)
+        E(0xAD800000u | 0x7Eu << 15 | (q + 1) << 10 | 31u << 5 | q); // stp q<q>, q<q+1>, [sp, #-32]!
+    E(0xAA0003E0u | (uint32_t)ENV << 16 | 0); // mov x0, x27
+    E(0x2A0003E0u | (uint32_t)SMB << 16 | 1); // mov w1, w24
+    ldrw(2, SMT, 0); // w2 = info
+    uint64_t f = (uint64_t)(uintptr_t)jit_sm_miss;
+    E(0xD2800000u | (uint32_t)(f & 0xffff) << 5 | T0);
+    for (unsigned h = 1; h < 4; h++)
+        E(0xF2800000u | h << 21 | (uint32_t)(f >> 16 * h & 0xffff) << 5 | T0); // movz/movk x16, f
+    E(0xD63F0000u | T0 << 5); // blr x16
+    E(0xAA0003E0u | 0u << 16 | SMB); // mov x24, x0
+    for (int q = 30; q >= 0; q -= 2)
+        E(0xACC00000u | 2u << 15 | (uint32_t)(q + 1) << 10 | 31u << 5 | (uint32_t)q); // ldp q, q, [sp], #32
+    E(0xA8C00000u | 2u << 15 | 31u << 10 | 31u << 5 | SMT); // ldp x25, xzr, [sp], #16 (not x25 twice: unpredictable)
+    E(0xA8C00000u | 2u << 15 | 30u << 10 | 31u << 5 | 18); // ldp x18, x30, [sp], #16
+    for (int r = 16; r >= 0; r -= 2)
+        E(0xA8C00000u | 2u << 15 | (uint32_t)(r + 1) << 10 | 31u << 5 | (uint32_t)r); // ldp x<r>, x<r+1>, [sp], #16
+    E(0x91001000u | SMT << 5 | SMT); // add x25, x25, #4
+    E(0xD61F0000u | SMT << 5); // br x25
 }
 /* A load or store at [x28, w<ea>, uxtw]: guest memory from its base register. */
 static void ldst(uint32_t op, int t, int ea) {
@@ -7077,6 +7119,8 @@ static void init(CPU *c) {
     lvsl_tab = cp;
     for (uint32_t k = 0; k < 8; k++)
         E(k < 4 ? 0x03020100u + 0x04040404u * k : 0x0c0d0e0fu - 0x04040404u * (k - 4));
+    if (jit_softmmu && jit_sm_miss && !jit_vm_buf)
+        sm_stub_emit(); // before the first block: sm_base branches to it
     code0 = cp;
     if (!check && ((fp_lazy_enabled && !fp_old) || (jit_vm_buf && jsys))) {
         if (fp_lazy_enabled && !fp_old)

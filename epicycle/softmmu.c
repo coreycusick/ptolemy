@@ -2,18 +2,26 @@
 // Software MMU for JIT code (PT_SOFTMMU): the environment side of jit.c's software TLB.
 //
 // Without a hypervisor (no HVF on iOS) and with 16 KiB host pages (no 4 KiB host mappings of guest pages, as the
-// Linux stand's EA windows make), guest data accesses go through a TLB that JIT code looks up itself (jit.c sm_base):
-// one table per mode - real (DR=0), DR=1 PR=0, DR=1 PR=1 - of 2^jit_sm_bits entries {read tag, write tag, addend}.
-// A miss leaves the poison base in the access's base register: the access faults in a 4 GiB PROT_NONE reservation,
-// and the handler here
-//   - fills the entry from pt_xlate (a write tag only when the page may be written: protection and C set) and resumes
-//     the same instruction with its base register moved from the poison onto the page,
-//   - emulates the access when it is a device, ROM written, or an access across a page boundary, and skips it,
-//   - or delivers the DSI as the stand's window handler does (jit_restore, ppc_mmu_fault, the JIT's fault exit).
-// The TLB follows the JIT's hooks: jit_dmap (mode change; flush), jit_dsr (SRs), jit_dtlbie (tlbie).
+// Linux stand's EA windows make), guest data accesses go through a TLB that JIT code looks up itself (jit.c sm_base).
+// Tables of 2^jit_sm_bits entries {read tag, write tag, addend}: one for real mode (DR=0), and for DR=1 one pair
+// (PR=0, PR=1) per SR configuration in NSLOT slots, as hvf.c keeps ARM tables per configuration: XNU reloads the
+// segment registers on every exception from user mode and back, and a configuration seen before comes back by its
+// tables alone.
+//
+// A miss calls jit.c's miss stub, which saves the JIT's registers and calls sm_miss(): an ordinary RAM page is filled
+// and the access goes on. Anything else - a device, ROM written, guarded memory, an access across a page, a page that
+// does not translate - gets the poison base: the access faults in a 4 GiB PROT_NONE reservation, and the handler here
+// asks the board's guard (env_guard: guarded VRAM, the Voodoo's view) and retries, emulates the access through the
+// devices and skips it, or delivers the DSI as the stand's window handler does (jit_restore, ppc_mmu_fault, the JIT's
+// fault exit). PT_SM_STUB=0: every miss through the fault (as at first).
+//
+// Physical memory: the board's mappings when it has some (sm_region_host: nohv.c's pt_hv_map regions, with their
+// protection), else c->preg. The tables follow the JIT's hooks: jit_dmap (mode change; flush), jit_dsr (SRs),
+// jit_dtlbie (tlbie); and sm_invalidate_host when a mapping or its protection changes (any thread).
 #define _GNU_SOURCE
 #include "ppc.h"
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <sys/mman.h>
 #ifdef __linux__
@@ -26,22 +34,45 @@
 extern int jit_softmmu;
 extern unsigned jit_sm_bits;
 extern unsigned long jit_mmio_n;
+extern uint64_t (*jit_sm_miss)(CPU *c, uint32_t ea, uint32_t info);
 
 typedef struct {
     uint32_t rtag, wtag;
     uint64_t addend;
 } SmEntry; // 16 bytes: jit.c indexes the table with lsl #4 and reads the tags at 0/4, the addend at 8
 
+enum {
+    NSLOT = 8
+};
 typedef struct {
     CPU *c;
-    uint8_t *mem[3]; // each table: the poison base at -8 (jit.c: ldur x24, [x28, #-8]), entries from 0
-    SmEntry *t[3];
-    unsigned long fill, emul, dsi, flush;
+    SmEntry *real;
+    struct {
+        uint32_t sr[16];
+        uint64_t used; // LRU tick; 0: free
+        int stale; // flushed while free: cleared when taken again
+        SmEntry *t[2]; // DR=1 PR=0, PR=1
+    } slot[NSLOT];
+    int cur;
+    uint64_t tick;
+    unsigned long fill, stub, emul, guard, dsi, flush, slot_hit, slot_miss;
 } Sm;
 static Sm sms[2];
 static int nsm;
 static uint8_t *poison;
 #define POISON_SIZE ((1ull << 32) + 0x10000)
+uint8_t *(*sm_region_host)(CPU *c, uint32_t ra, int st, int *guarded);
+
+/* The tables, the slots and the mappings change on the CPU's thread and on others (pt_hv_protect from a device
+ * thread): one spin lock, never held across a call into the board (env_guard, env_mmio). */
+static atomic_flag lk = ATOMIC_FLAG_INIT;
+void sm_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&lk, memory_order_acquire))
+        ;
+}
+void sm_unlock(void) {
+    atomic_flag_clear_explicit(&lk, memory_order_release);
+}
 
 static Sm *sm_of(CPU *c) {
     for (int i = 0; i < nsm; i++)
@@ -52,46 +83,126 @@ static Sm *sm_of(CPU *c) {
 static unsigned sm_n(void) {
     return 1u << jit_sm_bits;
 }
-/* An entry that no EA indexing it can match: the tag of a page whose index is not the entry's (jit.c's comparison). */
+static SmEntry sm_empty(uint32_t i) { // an entry no EA indexing it can match: the tag of a page with another index
+    return (SmEntry){(i ^ 1) << 12, (i ^ 1) << 12, 0};
+}
 static void sm_clear(SmEntry *t) {
     unsigned n = sm_n();
     for (unsigned i = 0; i < n; i++)
-        t[i] = (SmEntry){(i ^ 1) << 12, (i ^ 1) << 12, 0};
+        t[i] = sm_empty(i);
 }
-static int sm_mode(CPU *c) {
-    return c->msr & MSR_DR ? 1 + !!(c->msr & MSR_PR) : 0;
+static SmEntry *sm_table(Sm *s, CPU *c) { // the table of the current mode
+    if (!(c->msr & MSR_DR))
+        return s->real;
+    return s->slot[s->cur].t[!!(c->msr & MSR_PR)];
+}
+static SmEntry *sm_alloc(void) { // the poison base at -8 (jit.c: ldur x24, [x28, #-8]), entries from 0
+    size_t sz = 16 + (size_t)sm_n() * sizeof(SmEntry);
+    uint8_t *m = mmap(0, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) {
+        perror("softmmu: TLB");
+        exit(1);
+    }
+    memcpy(m + 8, &poison, 8);
+    SmEntry *t = (SmEntry *)(m + 16);
+    sm_clear(t);
+    return t;
 }
 
 // --- hooks of the JIT -----------------------------------------------------------------------------------------------
+/* Every DR=1 table (BATs, SDR1, a full tlbie): the current SRs take slot 0, cleared now; the others are cleared when
+ * taken again - Mac OS 9's nanokernel changes BATs thousands of times a second. The real-mode table stays: EA = RA, and
+ * a change of the mappings under it comes through sm_invalidate_host. */
+static void sm_flush_locked(Sm *s, CPU *c) {
+    for (int i = 0; i < NSLOT; i++) {
+        s->slot[i].stale |= s->slot[i].used != 0;
+        s->slot[i].used = 0;
+    }
+    s->cur = 0;
+    if (s->slot[0].stale) {
+        sm_clear(s->slot[0].t[0]);
+        sm_clear(s->slot[0].t[1]);
+        s->slot[0].stale = 0;
+    }
+    memcpy(s->slot[0].sr, c->sr, sizeof c->sr);
+    s->slot[0].used = ++s->tick;
+    s->flush++;
+}
 static void sm_dmap(CPU *c, int flush) {
     Sm *s = sm_of(c);
-    if (flush) {
-        for (int k = 0; k < 3; k++)
-            sm_clear(s->t[k]);
-        s->flush++;
-    }
-    c->vbase = (uint8_t *)s->t[sm_mode(c)];
+    sm_lock();
+    if (flush)
+        sm_flush_locked(s, c);
+    c->vbase = (uint8_t *)sm_table(s, c);
+    sm_unlock();
 }
-static void sm_dsr(CPU *c) { // SRs changed: the DR tables translate through them
+static void sm_dsr(CPU *c) { // SRs changed: the slot of their values, or the least recently used one cleared for them
     Sm *s = sm_of(c);
-    sm_clear(s->t[1]);
-    sm_clear(s->t[2]);
-    s->flush++;
+    sm_lock();
+    int f = -1;
+    for (int i = 0; i < NSLOT && f < 0; i++)
+        if (s->slot[i].used && !memcmp(s->slot[i].sr, c->sr, sizeof c->sr))
+            f = i;
+    if (f >= 0)
+        s->slot_hit++;
+    else {
+        s->slot_miss++;
+        f = 0;
+        for (int i = 1; i < NSLOT; i++)
+            if (s->slot[i].used < s->slot[f].used)
+                f = i;
+        if (s->slot[f].used || s->slot[f].stale) {
+            sm_clear(s->slot[f].t[0]);
+            sm_clear(s->slot[f].t[1]);
+            s->slot[f].stale = 0;
+        }
+        memcpy(s->slot[f].sr, c->sr, sizeof c->sr);
+    }
+    s->slot[f].used = ++s->tick;
+    s->cur = f;
+    c->vbase = (uint8_t *)sm_table(s, c);
+    sm_unlock();
+}
+static void drop(SmEntry *t, uint32_t pg) {
+    uint32_t ix = pg >> 12 & (sm_n() - 1);
+    if (t[ix].rtag == pg || t[ix].wtag == pg)
+        t[ix] = sm_empty(ix);
 }
 static void sm_dtlbie(CPU *c, const uint32_t *ea, int n) { // tlbie ignores the segment: its page in every segment
     Sm *s = sm_of(c);
-    if (n < 0) {
-        sm_dsr(c);
-        return;
-    }
-    unsigned mask = sm_n() - 1;
-    for (int i = 0; i < n; i++)
-        for (uint32_t seg = 0; seg < 16; seg++) {
-            uint32_t pg = seg << 28 | (ea[i] & 0x0ffff000u), ix = pg >> 12 & mask;
-            for (int k = 1; k < 3; k++)
-                if (s->t[k][ix].rtag == pg || s->t[k][ix].wtag == pg)
-                    s->t[k][ix] = (SmEntry){(ix ^ 1) << 12, (ix ^ 1) << 12, 0};
+    sm_lock();
+    if (n < 0)
+        sm_flush_locked(s, c);
+    else
+        for (int i = 0; i < n; i++)
+            for (uint32_t seg = 0; seg < 16; seg++)
+                for (int k = 0; k < NSLOT; k++)
+                    if (s->slot[k].used) {
+                        drop(s->slot[k].t[0], seg << 28 | (ea[i] & 0x0ffff000u));
+                        drop(s->slot[k].t[1], seg << 28 | (ea[i] & 0x0ffff000u));
+                    }
+    sm_unlock();
+}
+static void inval_host(SmEntry *t, uintptr_t lo, uintptr_t hi) {
+    unsigned n = sm_n();
+    for (unsigned i = 0; i < n; i++)
+        if ((t[i].rtag >> 12 & (n - 1)) == i) { // valid
+            uintptr_t h = (uintptr_t)(t[i].addend + t[i].rtag);
+            if (h >= lo && h < hi)
+                t[i] = sm_empty(i);
         }
+}
+/* Host memory [lo, hi) was unmapped or its protection changed: no table may keep a page of it. Called with the lock. */
+void sm_invalidate_host(const void *lo, const void *hi) {
+    for (int k = 0; k < nsm; k++) {
+        Sm *s = &sms[k];
+        inval_host(s->real, (uintptr_t)lo, (uintptr_t)hi);
+        for (int i = 0; i < NSLOT; i++)
+            if (s->slot[i].used) {
+                inval_host(s->slot[i].t[0], (uintptr_t)lo, (uintptr_t)hi);
+                inval_host(s->slot[i].t[1], (uintptr_t)lo, (uintptr_t)hi);
+            }
+    }
 }
 
 // --- translation ---------------------------------------------------------------------------------------------------
@@ -104,19 +215,61 @@ static uint32_t sm_xlate(CPU *c, uint32_t ea, int st, uint32_t *ra, int *wr) {
     }
     return pt_xlate(c, ea, st, !!(c->msr & MSR_PR), ra, wr);
 }
-/* The host page of RA's page, or NULL (a device). The stand's user mode has no physical regions: memory at mem. */
-static uint8_t *sm_host(CPU *c, uint32_t ra, int st) {
+/* The host page of RA's page for an access (st: a store), or NULL: a device, ROM written, or (*guarded) a mapping whose
+ * protection refuses it. The stand's user mode has no physical regions: memory at mem. With the lock. */
+static uint8_t *sm_host(CPU *c, uint32_t ra, int st, int *guarded) {
+    *guarded = 0;
+    if (sm_region_host)
+        return sm_region_host(c, ra & ~0xFFFu, st, guarded);
     if (!c->npreg)
         return c->mem + (ra & ~0xFFFu);
     return pmem_at(c, ra & ~0xFFFu, 0x1000, st);
 }
-static void sm_phys(CPU *c, uint32_t ra, uint8_t *b, int n, int st) { // as mmu.c phys(): RAM/ROM, else a device
-    uint8_t *p = c->npreg ? pmem_at(c, ra, (uint32_t)n, st) : c->mem + ra;
-    if (p) {
+/* Fills the current table's entry for EA's page with host page h (writable too if wr). Returns the addend. With the
+ * lock. */
+static uint64_t sm_fill(Sm *s, CPU *c, uint32_t ea, uint32_t ra, uint8_t *h, int wr) {
+    uint32_t pg = ea & ~0xFFFu, ix = pg >> 12 & (sm_n() - 1);
+    SmEntry *e = &sm_table(s, c)[ix];
+    uint64_t add = (uint64_t)(uintptr_t)h - pg;
+    int g;
+    if (e->addend != add || (e->rtag != pg && e->wtag != pg)) // another page here: both tags go
+        *e = sm_empty(ix), e->addend = add;
+    e->rtag = pg;
+    if (wr && sm_host(c, ra, 1, &g) == h)
+        e->wtag = pg;
+    s->fill++;
+    return add;
+}
+/* The JIT's miss stub (jit.c): EA, info = size << 1 | store. The addend of a page filled now, or the poison base: the
+ * access then faults and on_fault does the rest. Nothing guest-visible happens here but the PTE's R/C bits, which the
+ * access sets anyway. */
+static uint64_t sm_miss(CPU *c, uint32_t ea, uint32_t info) {
+    Sm *s = &sms[0]; // ponytail: one CPU (sm_of when two run on this path)
+    int sz = (int)(info >> 1), st = info & 1, wr, g;
+    uint32_t ra;
+    if ((ea & 0xFFF) + (uint32_t)sz > 0x1000 || sm_xlate(c, ea, st, &ra, &wr))
+        return (uint64_t)(uintptr_t)poison;
+    sm_lock();
+    uint8_t *h = sm_host(c, ra, st, &g);
+    if (!h || (st && !wr)) {
+        sm_unlock();
+        return (uint64_t)(uintptr_t)poison;
+    }
+    uint64_t add = sm_fill(s, c, ea, ra, h, wr);
+    s->stub++;
+    sm_unlock();
+    return add;
+}
+static void sm_phys(CPU *c, uint32_t ra, uint8_t *b, int n, int st) { // as mmu.c phys(): memory, else a device
+    int g;
+    sm_lock();
+    uint8_t *h = sm_host(c, ra, st, &g);
+    sm_unlock();
+    if (h) {
         if (st)
-            memcpy(p, b, n);
+            memcpy(h + (ra & 0xFFF), b, n);
         else
-            memcpy(b, p, n);
+            memcpy(b, h + (ra & 0xFFF), n);
     } else if (c->env_mmio) {
         c->env_mmio(c, ra, b, n, st);
         jit_mmio_n++;
@@ -126,7 +279,8 @@ static void sm_phys(CPU *c, uint32_t ra, uint8_t *b, int n, int st) { // as mmu.
 
 // --- the host's signal frame ----------------------------------------------------------------------------------------
 #ifdef __APPLE__
-#define UC_X(uc, n) ((n) < 29 ? &(uc)->uc_mcontext->__ss.__x[n] : (n) == 29 ? &(uc)->uc_mcontext->__ss.__fp : &(uc)->uc_mcontext->__ss.__lr)
+#define UC_X(uc, n)                                                                                                   \
+    ((n) < 29 ? &(uc)->uc_mcontext->__ss.__x[n] : (n) == 29 ? &(uc)->uc_mcontext->__ss.__fp : &(uc)->uc_mcontext->__ss.__lr)
 #define UC_PC(uc) ((uc)->uc_mcontext->__ss.__pc)
 static void *uc_v(ucontext_t *uc, unsigned n) {
     return &uc->uc_mcontext->__ns.__v[n];
@@ -216,33 +370,30 @@ static void dsi(CPU *c, Sm *s, ucontext_t *uc, uint32_t ea, int st, uint32_t why
     s->dsi++;
 }
 
-/* The access done here, byte by byte through the MMU (both pages checked first: a store is never partial), then the
- * instruction skipped. 0, or the DSI reason with *fea the EA that failed. */
+/* The access done here, through the MMU (both pages checked first: a store is never partial), then the instruction
+ * skipped. 0, or the DSI reason with *fea the EA that failed. */
 static uint32_t emulate(CPU *c, ucontext_t *uc, Acc *a, uint32_t ea, uint32_t *fea) {
     uint32_t ra;
     int wr;
     uint32_t last = ea + (uint32_t)a->n - 1;
     uint32_t why = sm_xlate(c, ea, a->st, &ra, &wr);
+    *fea = ea;
     if (!why && (last ^ ea) >> 12) // the second page, at its start (DAR as the interpreter's mmu.c acc() gives it)
-        ea = last & ~0xFFFu, why = sm_xlate(c, ea, a->st, &ra, &wr);
-    if (why) {
-        *fea = ea;
+        *fea = last & ~0xFFFu, why = sm_xlate(c, last & ~0xFFFu, a->st, &ra, &wr);
+    if (why)
         return why;
-    }
-    ea = last - (uint32_t)a->n + 1;
-    uint8_t b[16];
-    if (a->st) {
-        if (a->simd) {
-            void *v = uc_v(uc, (unsigned)a->rt);
-            memcpy(b, v, (size_t)a->n);
-        } else {
-            uint64_t v = a->cas ? xr(uc, (unsigned)(a->rt)) : xr(uc, (unsigned)a->rt);
-            memcpy(b, &v, (size_t)a->n); // the bytes as STR stores them (little-endian host): memory order
-        }
-    }
-    if (a->cas) { // casal ws, wt, [xn]: compare ws (rs, bits 16-20) with memory, store wt if equal; ws = old
+    if (a->cas) {
         fprintf(stderr, "softmmu: stwcx. to a device or across pages at %08x (unsupported)\n", ea);
         abort();
+    }
+    uint8_t b[16];
+    if (a->st) {
+        if (a->simd)
+            memcpy(b, uc_v(uc, (unsigned)a->rt), (size_t)a->n);
+        else {
+            uint64_t v = xr(uc, (unsigned)a->rt);
+            memcpy(b, &v, (size_t)a->n); // the bytes as STR stores them (little-endian host): memory order
+        }
     }
     for (int i = 0; i < a->n;) { // one piece per page
         uint32_t e = ea + (uint32_t)i;
@@ -272,37 +423,40 @@ static struct sigaction old_segv, old_bus;
 static void on_fault(int sig, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_;
     uint8_t *fa = si->si_addr;
-    CPU *c = nsm ? sms[0].c : NULL;
-    // ponytail: the CPU whose thread faulted (two CPUs) - per-thread state when SMP runs on this path
-    Sm *s = c ? sm_of(c) : NULL;
+    Sm *s = nsm ? &sms[0] : NULL; // ponytail: the faulting thread's CPU when two run on this path
+    CPU *c = s ? s->c : NULL;
     Acc a;
     if (!s || fa < poison || fa >= poison + POISON_SIZE || !decode(*(uint32_t *)UC_PC(uc), uc, &a)) {
         struct sigaction *o = sig == SIGBUS ? &old_bus : &old_segv; // not ours: as before
         sigaction(sig, o, NULL);
         return;
     }
-    uint32_t ea = (uint32_t)(a.addr - (uint64_t)poison), ra;
-    int wr;
-    int cross = (ea & 0xFFF) + (uint32_t)a.n > 0x1000;
-    if (!cross) {
+    uint32_t ea = (uint32_t)(a.addr - (uint64_t)(uintptr_t)poison), ra;
+    int wr, g = 0;
+    if ((ea & 0xFFF) + (uint32_t)a.n <= 0x1000) {
         uint32_t why = sm_xlate(c, ea, a.st, &ra, &wr);
         if (why) {
             dsi(c, s, uc, ea, a.st, why);
             return;
         }
-        uint8_t *h = sm_host(c, ra, a.st);
-        if (h && (!a.st || wr)) { // RAM: fill and retry
-            uint32_t pg = ea & ~0xFFFu, ix = pg >> 12 & (sm_n() - 1);
-            SmEntry *e = &s->t[sm_mode(c)][ix];
-            uint64_t add = (uint64_t)(uintptr_t)h - pg;
-            if (e->addend != add || (e->rtag != pg && e->wtag != pg)) // another page here: both tags go
-                *e = (SmEntry){(ix ^ 1) << 12, (ix ^ 1) << 12, add};
-            e->rtag = pg;
-            if (wr && sm_host(c, ra, 1))
-                e->wtag = pg;
+        sm_lock();
+        uint8_t *h = sm_host(c, ra, a.st, &g);
+        if (h && (!a.st || wr)) { // memory (PT_SM_STUB=0, or it changed since the stub): fill, run the access again
+            uint64_t add = sm_fill(s, c, ea, ra, h, wr);
+            sm_unlock();
             *UC_X(uc, a.rn) += add - (uint64_t)(uintptr_t)poison;
-            s->fill++;
             return;
+        }
+        sm_unlock();
+        if (g && c->env_guard) { // guarded memory: the board opens it (1: run the access again) or emulates it (0)
+            s->guard++;
+            int r = c->env_guard(c, ra, ea, a.st, UC_PC(uc), *(uint32_t *)UC_PC(uc));
+            if (r > 0)
+                return;
+            if (r < 0) {
+                fprintf(stderr, "softmmu: guarded access failed at RA %08x (EA %08x)\n", ra, ea);
+                abort();
+            }
         }
     }
     uint32_t fea;
@@ -316,8 +470,10 @@ static void on_fault(int sig, siginfo_t *si, void *uc_) {
 
 /* Attaches the software MMU to CPU c (before jit_run): the poison reservation, the tables, the hooks. */
 void sm_attach(CPU *c) {
-    if (nsm == 2)
-        abort();
+    if (nsm == 1) {
+        fprintf(stderr, "softmmu: one CPU only\n");
+        exit(2);
+    }
     if (getenv("PT_SM_BITS"))
         jit_sm_bits = (unsigned)atoi(getenv("PT_SM_BITS"));
     if (jit_sm_bits < 8 || jit_sm_bits > 20)
@@ -336,26 +492,28 @@ void sm_attach(CPU *c) {
     }
     Sm *s = &sms[nsm++];
     s->c = c;
-    for (int k = 0; k < 3; k++) {
-        size_t sz = 16 + (size_t)sm_n() * sizeof(SmEntry);
-        s->mem[k] = mmap(0, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (s->mem[k] == MAP_FAILED) {
-            perror("softmmu: TLB");
-            exit(1);
-        }
-        s->t[k] = (SmEntry *)(s->mem[k] + 16);
-        memcpy(s->mem[k] + 8, &poison, 8);
-        sm_clear(s->t[k]);
+    s->real = sm_alloc();
+    for (int i = 0; i < NSLOT; i++) {
+        s->slot[i].t[0] = sm_alloc();
+        s->slot[i].t[1] = sm_alloc();
     }
+    memcpy(s->slot[0].sr, c->sr, sizeof c->sr);
+    s->slot[0].used = ++s->tick;
     jit_softmmu = 1;
+    const char *stub = getenv("PT_SM_STUB");
+    jit_sm_miss = stub && *stub == '0' ? NULL : sm_miss;
     jit_dmap = sm_dmap;
     jit_dsr = sm_dsr;
     jit_dtlbie = sm_dtlbie;
-    c->vbase = (uint8_t *)s->t[sm_mode(c)];
+    c->vbase = (uint8_t *)sm_table(s, c);
 }
 void sm_stats(CPU *c) {
     Sm *s = sm_of(c);
-    if (s)
-        fprintf(stderr, "softmmu: %u entries per mode; fills %lu, emulated %lu, DSI %lu, flushes %lu\n", sm_n(),
-                s->fill, s->emul, s->dsi, s->flush);
+    if (!s)
+        return;
+    fprintf(stderr,
+            "softmmu: %u entries per table; fills %lu (by the stub %lu), emulated %lu, guarded %lu, DSI %lu, flushes %lu; "
+            "SR configurations reused %lu, new %lu\n",
+            sm_n(), s->fill, s->stub, s->emul, s->guard, s->dsi, s->flush, s->slot_hit, s->slot_miss);
+    s->fill = s->stub = s->emul = s->guard = s->dsi = s->slot_hit = s->slot_miss = 0;
 }

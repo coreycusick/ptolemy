@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # The software MMU (PT_SOFTMMU, epicycle/softmmu.c): Epicycle's CPU tests with every guest data access through the
 # software TLB instead of host mappings. Runs on AArch64 Linux and on macOS (Apple silicon).
-#   bare metal: sys1-3, sys7-9 must reproduce ref/sysN.bin (interpreter, JIT, JIT with PT_CHECK=1, a 256-entry TLB);
+#   bare metal: sys1-3, sys7-9 must reproduce ref/sysN.bin (interpreter, JIT, JIT with PT_CHECK=1, a 256-entry TLB,
+#               every miss through the fault instead of the stub);
 #               sys4-6 must match the interpreter.
 #   user mode:  atom 7, loop 3 under PT_CHECK=1; the others the interpreter's exit code (a hash).
 # Test programs: tests/epicycle/bin (prebuilt; tools/build-epicycle-tests.sh rebuilds them with LLVM).
@@ -24,12 +25,13 @@ echo "== bare metal against the reference journals"
 for n in 1 2 3 7 8 9; do
     g4=""
     [ "$n" = 9 ] && g4="PT_SYS_G4=1"
-    for mode in interp jit check small; do
+    for mode in interp jit check small nostub; do
         case $mode in
         interp) cmd="env $g4 $B/pt -i -s $T/bin/sys$n.elf" ;;
         jit) cmd="env $g4 PT_SOFTMMU=1 $B/pt -s $T/bin/sys$n.elf" ;;
         check) cmd="env $g4 PT_SOFTMMU=1 PT_CHECK=1 $B/pt -s $T/bin/sys$n.elf" ;;
         small) cmd="env $g4 PT_SOFTMMU=1 PT_SM_BITS=8 $B/pt -s $T/bin/sys$n.elf" ;;
+        nostub) cmd="env $g4 PT_SOFTMMU=1 PT_SM_STUB=0 $B/pt -s $T/bin/sys$n.elf" ;;
         esac
         $cmd > "$B/sys$n.$mode.bin" 2> "$B/sys$n.$mode.err"
         if cmp -s "$B/sys$n.$mode.bin" "$T/ref/sys$n.bin"; then ok "sys$n $mode"; else bad "sys$n $mode (see $B/sys$n.$mode.err)"; fi

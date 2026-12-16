@@ -9,6 +9,16 @@ cd "$(dirname "$0")/.."
 E=${E:-./epicycle}
 P=${P:-src/optics}
 O=${O:-build/optics}
+# PT_ENGINE_SOFTMMU=1: the engine without Hypervisor.framework - epicycle/nohv.c over the software MMU
+# (epicycle/softmmu.c), one CPU - into build/ptolemy-engine-softmmu unless OUT names another file.
+if [ "${PT_ENGINE_SOFTMMU:-0}" != 0 ]; then
+    OUT=${OUT:-build/ptolemy-engine-softmmu}
+    cpu="$E/nohv.c $E/softmmu.c"
+    cpuflags=""
+else
+    cpu="$E/hvf.c"
+    cpuflags="-DPT_HVF"
+fi
 OUT=${OUT:-build/ptolemy-engine}
 mkdir -p "$O"
 CF="-std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror -Iinclude -I$P -I$P/foundation"
@@ -78,9 +88,9 @@ icns= # the engine's Dock icon (assets/engine.icns, a copy of the owner's PowerP
 # The name in the Mac's menu bar (owner 6.12: "Ptolemy Engine", not the file's name): the engine is a bare executable
 # in Ptolemy.app, so its Info.plist is linked into it (no bundle identifier: the code signature's identity stays).
 plist=; [ -f assets/engine-Info.plist ] && plist="-Wl,-sectcreate,__TEXT,__info_plist,assets/engine-Info.plist"
-clang -std=gnu11 -D_DARWIN_C_SOURCE -DPT_HVF -DPT_NO_MAIN $g5flags -O2 -Iinclude -I"$E" \
+clang -std=gnu11 -D_DARWIN_C_SOURCE $cpuflags -DPT_NO_MAIN $g5flags -O2 -Iinclude -I"$E" \
     src/firmware.c "$D"/export.o "$D"/agent.o "$D"/agent_guest.o "$D"/video_guest.o "$D"/video_macos.o -framework VideoToolbox \
-    "$E"/hvf.c "$E"/interp.c "$E"/altivec.c "$E"/mmu.c "$E"/jit.c $g5sources "$D"/libptdevices.a -force_load "$O/liboptics.a" $hvfobjs \
+    $cpu "$E"/interp.c "$E"/altivec.c "$E"/mmu.c "$E"/jit.c $g5sources "$D"/libptdevices.a -force_load "$O/liboptics.a" $hvfobjs \
     "$D"/stand_window_macos.o "$D"/display_macos.o "$D"/guest_window_macos.o "$D"/net_macos.o "$D"/web_macos.o "$D"/antikythera_macos.o "$D"/antikythera_egress.o "$D"/antikythera_movie.o "$D"/font.o "$D"/font-html.o "$D"/camera_macos.o \
     -framework CoreText -framework WebKit -framework Network -framework Carbon -framework AppKit -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation \
     -framework vmnet -framework ImageIO -framework CoreGraphics -framework Hypervisor -framework AudioUnit -framework AudioToolbox -framework CoreAudio \

@@ -21,7 +21,8 @@ tests (`-s`: supervisor mode, exceptions, 750 MMU).
 | `interp970.c`, `mmu970.c` | experimental PowerPC 970 (G5) interpreter and MMU, not part of the app (below) |
 | `linux.c` | Linux stand: ELF loader, Linux PPC system calls; bare metal with RAM in a memfd and EA windows filled on SIGSEGV |
 | `hvf.c` | Hypervisor.framework VM (macOS): ARM page tables that mirror the PPC MMU, filled on access faults; DSI from JIT code; the HVF stand's `main` |
-| `softmmu.c` | software MMU (`PT_SOFTMMU`), for hosts without a hypervisor or 4 KiB pages (iOS): per-mode software TLBs that JIT code looks up itself, filled, emulated (devices, page crossings) or turned into a DSI from the fault of a poisoned access |
+| `softmmu.c` | software MMU (`PT_SOFTMMU`), for hosts without a hypervisor or 4 KiB pages (iOS): software TLBs that JIT code looks up itself (real mode, and per SR configuration DR=1 for PR=0/1), filled by the JIT's miss stub, or from the fault of a poisoned access: guarded memory, devices, page crossings, DSI |
+| `nohv.c` | the machine without HVF: `hvf.c`'s `pt_hv_*` for `src/firmware.c` over `softmmu.c` (mappings with their protection, the guest's counter); one CPU |
 | `hv.entitlements` | the `com.apple.security.hypervisor` entitlement for signing the HVF stand, the probes and the product |
 | `profdump.py` | reads `prof.bin`: the hottest PPC blocks and their ARM64 code (capstone) |
 
@@ -118,8 +119,8 @@ PowerPC test programs:
   paths as they were; a name set explicitly wins. `PT_FP_FR`, `PT_FP_SGL`, `PT_VMX_MEM`, `PT_VMX_VSCR`, `PT_VMX_FP`,
   `PT_VMX_VR_CACHE` (the VRs in NEON registers) and `PT_VMX_LVX_Q` are on unless set to 0.
 - `PT_SOFTMMU=1` (stands): guest data through the software TLB (`softmmu.c`) instead of host mappings;
-  `PT_SM_BITS=n` (8..20, default 12): 2^n entries per mode. With `PT_STATS=1` the stand prints its fills, emulated
-  accesses, DSIs and flushes.
+  `PT_SM_BITS=n` (8..20, default 12): 2^n entries per table; `PT_SM_STUB=0`: every miss through the fault (no miss
+  stub). With `PT_STATS=1` the stand prints its fills, emulated accesses, DSIs, flushes and SR configurations.
 - `PT_CPUS=2` (the machine, a G4, not with `--interpreter`): a second CPU on its own host thread. `PT_SMP_SERIAL=1`:
   the two take turns and nothing runs in parallel, to tell a concurrency defect from any other.
 
@@ -209,7 +210,9 @@ the lab cannot check it because Unicorn has no FR.
 - x18 belongs to the register cache: fine on Linux and in the VM; a Darwin user-mode host (`PT_SOFTMMU`) leaves it
   out.
 - `PT_SOFTMMU` (work in progress, the `softmmu` branch): one CPU only; x24 and x25 leave the register cache for the
-  lookup (about 8 instructions per access on a hit); icbi with DR=1 runs in the interpreter; `stwcx.` with two CPUs
+  lookup (7 instructions and a taken branch per access on a hit; a miss saves 20 registers and the 32 vector
+  registers around a call); mftb and mfdec leave JIT code (the VM's counter path); icbi with DR=1 runs in the
+  interpreter; `stwcx.` with two CPUs
   to a device or across a page aborts; on iOS the JIT's code memory still needs a mirrored mapping in place of
   `pthread_jit_write_protect_np`.
 
