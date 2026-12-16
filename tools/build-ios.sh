@@ -76,7 +76,7 @@ rm -rf "$APP"
 mkdir -p "$APP"
 $CXX $objs -framework UIKit -framework Metal -framework QuartzCore -framework Foundation \
     -framework CoreGraphics -framework AudioToolbox -framework AVFoundation -framework CoreMedia -framework CoreVideo \
-    -framework VideoToolbox -framework ImageIO -framework CoreText -framework IOSurface -o "$APP/Ptolemy"
+    -framework VideoToolbox -framework ImageIO -framework CoreText -framework IOSurface -framework UniformTypeIdentifiers -o "$APP/Ptolemy"
 ID=${PT_IOS_BUNDLE_ID:-com.coreycusick.ptolemy}
 cat > "$APP/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -96,8 +96,8 @@ cat > "$APP/Info.plist" <<PLIST
 	<key>UIRequiresFullScreen</key><true/>
 	<key>UIStatusBarHidden</key><true/>
 	<key>UILaunchScreen</key><dict/>
-	<key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
-	<key>UISupportedInterfaceOrientations~ipad</key><array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+	<key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+	<key>UISupportedInterfaceOrientations~ipad</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
 	<key>UIApplicationSupportsIndirectInputEvents</key><true/>
 	<key>UIApplicationSceneManifest</key>
 	<dict>

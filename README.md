@@ -503,12 +503,18 @@ into an iOS app, `build/ios/<sdk>/Ptolemy.app` and `Ptolemy.ipa`: `src/ios/ptole
 Mac's window and launcher (a Metal view with the window's shaders; touch as the mouse, two-finger tap a right click,
 three-finger tap the on-screen keyboard; a hardware keyboard, mouse or trackpad as they are). JIT code is written
 through one mapping and runs from a second, read-execute one (`PT_JIT_MIRROR`, the default on iOS); the app needs JIT
-permission and the extended-addressing and increased-memory-limit entitlements (`ios/Ptolemy.entitlements`). One
-machine from the app's Documents folder (Files: On My iPhone > Ptolemy): a `.sparsebundle` disk (the Mac's, as it
-is), an optional `.iso`/`.cdr` to boot from, `ptolemy-env.txt` and `ptolemy-args.txt` to change the engine's
-environment or arguments, and the run's `session.log`. Not on iOS yet: vmnet (the user-mode NAT is used), the web
-gateway and Antikythera, the camera, `.dmg` media (hdiutil), a launcher, restarting in place (a guest restart ends
-the run; open the app again).
+permission and the extended-addressing and increased-memory-limit entitlements (`ios/Ptolemy.entitlements`). The app
+opens on a library of machines in its Documents folder (Files: On My iPhone > Ptolemy): each is a folder in
+`Machines/` with its `.sparsebundle` disk (the Mac's, as it is, or a blank one the library makes), `nvram.bin` and
+`machine.plist` (the disc inserted, whether to start from it, memory); `.iso`/`.cdr` discs in Documents are shared,
+and the library imports them from Files. It shows whether JIT is on and warns before starting a machine without it.
+The machine's toolbar has the on-screen keyboard, a menu (hide the toolbar, quit), and on a big, near-square screen
+(an open iPhone Duo) a laptop button: the machine as a PowerBook G4 Titanium held open, its 1152 x 768 screen in the
+lid above the fold and a multi-touch keyboard (a tapped modifier holds for the next key) and trackpad with its button
+on the deck below. `ptolemy-env.txt` (in Documents, or a machine's folder) sets the engine's environment, a
+machine's `ptolemy-args.txt` its arguments; the run's output is `session.log` in Documents. Not on iOS yet: vmnet
+(the user-mode NAT is used), the web gateway and Antikythera, the camera, `.dmg` media (hdiutil), more than one
+machine per launch or restarting in place (a guest restart ends the run; open the app again).
 
 On a phone, JIT comes from a debugger: install the `.ipa` with a sideloading tool that signs it with your own
 account (SideStore, AltStore), then enable JIT for it with StikDebug; the app waits ("Waiting for JIT") until a

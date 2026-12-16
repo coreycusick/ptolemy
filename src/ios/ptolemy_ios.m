@@ -4,19 +4,22 @@
  * pt_firmware_main by the build), which hands its window to pt_stand_window_main here: the frame is drawn by Metal from
  * the Radeon's frame lease with the Mac window's shaders, touches and keys go into the machine's input queue.
  *
- * One machine, from the app's Documents folder (the Files app: On My iPhone > Ptolemy):
- *   *.sparsebundle   the disk (the Mac's Tiger.sparsebundle from its .ptolemy folder, as it is)
- *   *.iso, *.cdr     a CD/DVD in the drive, booted from when present (an image of the install DVD)
- *   nvram.bin        the machine's NVRAM (made when missing)
- *   ptolemy-args.txt optional: the engine's arguments, one per line, in place of the ones made here
+ * Machines, from the app's Documents folder (the Files app: On My iPhone > Ptolemy), chosen in the library at launch:
+ *   Machines/<name>/ one machine: its disk (*.sparsebundle; the library makes blank ones), nvram.bin, machine.plist
+ *                    (the disc inserted, whether to start from it, memory), optional ptolemy-env.txt/ptolemy-args.txt
+ *   *.iso, *.cdr     discs (an image of the install DVD), shared by the machines
  *   ptolemy-env.txt  optional: NAME=value lines set before the engine starts (PT_STATS=1, PT_EDID_MODE=1024x768, ...)
  *   session.log      the engine's output of the last run
+ * A disk left in Documents itself (before machines) becomes a machine of its own. One machine per process.
  * Touch: one finger is the mouse (tap clicks, drag drags), two fingers tap a right click, three fingers tap the
- * on-screen keyboard. A hardware keyboard, mouse or trackpad goes to the guest as it is. */
+ * on-screen keyboard (or the toolbar's keyboard button). A hardware keyboard, mouse or trackpad goes to the guest as it
+ * is. On a big, near-square screen (the Duo open) the toolbar's laptop button shows the machine as a PowerBook G4
+ * Titanium held open: the screen in its lid above the fold, the keyboard and trackpad on the deck below. */
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <AVFoundation/AVFoundation.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include "stand_window.h"
 #include "pt_boot_mode.h"
 #include <pthread.h>
@@ -161,6 +164,7 @@ static void send_key(unsigned usage, int pressed) {
 @interface PTMetalView : UIView <UIKeyInput>
 @property(nonatomic) CGRect guestRect; /* the guest's image in points, for touches */
 @property(nonatomic) BOOL wantsKeyboard;
+- (void)keyboard:(UITapGestureRecognizer *)g; /* the on-screen keyboard, on or off */
 @end
 @implementation PTMetalView {
     unsigned _buttons;
@@ -481,15 +485,439 @@ static void send_key(unsigned usage, int pressed) {
 }
 @end
 
+// --- the PowerBook G4 Titanium look (the Duo's big screen, held open like a laptop) ----------------------------------
+static UIColor *rgb(unsigned v, CGFloat a) {
+    return [UIColor colorWithRed:(v >> 16 & 255) / 255.0 green:(v >> 8 & 255) / 255.0 blue:(v & 255) / 255.0 alpha:a];
+}
+static void send_relative(int dx, int dy, unsigned buttons, int wheel) {
+    if (!sink.send)
+        return;
+    PtInputEvent e = {.type = PT_INPUT_RELATIVE, .buttons = buttons, .x = dx, .y = dy, .wheel = wheel};
+    sink.send(sink.opaque, &e);
+}
+/* Brushed titanium: a soft vertical gradient with faint horizontal grain. */
+static void titanium(CGContextRef g, CGRect r, BOOL lid) {
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGFloat c[] = {lid ? 0.80 : 0.83, lid ? 0.81 : 0.84, lid ? 0.82 : 0.85, 1,
+                   lid ? 0.70 : 0.73, lid ? 0.71 : 0.74, lid ? 0.73 : 0.76, 1};
+    CGFloat at[] = {0, 1};
+    CGGradientRef gr = CGGradientCreateWithColorComponents(cs, c, at, 2);
+    CGContextSaveGState(g);
+    CGContextClipToRect(g, r);
+    CGContextDrawLinearGradient(g, gr, r.origin, CGPointMake(r.origin.x, CGRectGetMaxY(r)), 0);
+    for (CGFloat y = r.origin.y; y < CGRectGetMaxY(r); y += 1.5) {
+        CGFloat a = 0.025 + 0.02 * sin(y * 12.9898);
+        CGFloat v = y - floor(y / 3) * 3 < 1.5 ? 1 : 0;
+        CGContextSetRGBStrokeColor(g, v, v, v, a);
+        CGContextSetLineWidth(g, 0.5);
+        CGContextMoveToPoint(g, r.origin.x, y);
+        CGContextAddLineToPoint(g, CGRectGetMaxX(r), y);
+        CGContextStrokePath(g);
+    }
+    CGContextRestoreGState(g);
+    CGGradientRelease(gr);
+    CGColorSpaceRelease(cs);
+}
+
+/* The lid: a titanium frame, the dark bezel, and the 15.2" wide screen (3:2) where the guest's image goes. */
+@interface PTLidView : UIView
+@property(nonatomic, readonly) CGRect screenRect;
+@end
+@implementation PTLidView
+- (instancetype)initWithFrame:(CGRect)f {
+    if ((self = [super initWithFrame:f])) {
+        self.opaque = YES;
+        self.contentMode = UIViewContentModeRedraw;
+    }
+    return self;
+}
+- (CGRect)bezelRect {
+    CGRect b = self.bounds;
+    CGFloat m = fmax(6, b.size.width * 0.03);
+    return CGRectInset(b, m, m);
+}
+- (CGRect)screenRect {
+    CGRect z = self.bezelRect;
+    CGFloat in = fmax(4, z.size.width * 0.018);
+    CGRect a = CGRectInset(z, in, in);
+    CGFloat w = a.size.width, h = w / 1.5;
+    if (h > a.size.height) {
+        h = a.size.height;
+        w = h * 1.5;
+    }
+    return CGRectMake(floor(CGRectGetMidX(a) - w / 2), floor(CGRectGetMidY(a) - h / 2), floor(w), floor(h));
+}
+- (void)drawRect:(CGRect)dirty {
+    (void)dirty;
+    CGContextRef g = UIGraphicsGetCurrentContext();
+    titanium(g, self.bounds, YES);
+    UIBezierPath *bezel = [UIBezierPath bezierPathWithRoundedRect:self.bezelRect cornerRadius:6];
+    [rgb(0x141516, 1) setFill];
+    [bezel fill];
+    [rgb(0x000000, 0.5) setStroke];
+    bezel.lineWidth = 1;
+    [bezel stroke];
+}
+@end
+
+/* The deck: the translucent black keyboard (US, as the TiBook's: function row, inverted-T arrows), the small trackpad
+ * and its separate button below it. Keys are multi-touch; a tapped modifier stays down for the next key or click. */
+typedef struct {
+    const char *label;
+    unsigned usage; /* HID page 7; 0: drawn only (fn, eject) */
+    float w;
+} KeyDef;
+enum { K_UPDOWN = 0xFFFF, K_END = 0 };
+static const KeyDef fnrow[] = {{"esc", 41, 1},  {"F1", 58, 1},  {"F2", 59, 1},  {"F3", 60, 1},  {"F4", 61, 1},
+                               {"F5", 62, 1},   {"F6", 63, 1},  {"F7", 64, 1},  {"F8", 65, 1},  {"F9", 66, 1},
+                               {"F10", 67, 1},  {"F11", 68, 1}, {"F12", 69, 1}, {"⏏", 0, 1}, {NULL, 0, 0}};
+static const KeyDef row1[] = {{"~\n`", 53, 1}, {"!\n1", 30, 1}, {"@\n2", 31, 1}, {"#\n3", 32, 1}, {"$\n4", 33, 1},
+                              {"%\n5", 34, 1}, {"^\n6", 35, 1}, {"&\n7", 36, 1}, {"*\n8", 37, 1}, {"(\n9", 38, 1},
+                              {")\n0", 39, 1}, {"_\n-", 45, 1}, {"+\n=", 46, 1}, {"delete", 42, 2}, {NULL, 0, 0}};
+static const KeyDef row2[] = {{"tab", 43, 1.5}, {"Q", 20, 1},   {"W", 26, 1},   {"E", 8, 1},  {"R", 21, 1},
+                              {"T", 23, 1},     {"Y", 28, 1},   {"U", 24, 1},   {"I", 12, 1}, {"O", 18, 1},
+                              {"P", 19, 1},     {"{\n[", 47, 1}, {"}\n]", 48, 1}, {"|\n\\", 49, 1.5}, {NULL, 0, 0}};
+static const KeyDef row3[] = {{"caps lock", 57, 1.75}, {"A", 4, 1},  {"S", 22, 1},     {"D", 7, 1},
+                              {"F", 9, 1},             {"G", 10, 1}, {"H", 11, 1},     {"J", 13, 1},
+                              {"K", 14, 1},            {"L", 15, 1}, {":\n;", 51, 1},  {"\"\n'", 52, 1},
+                              {"return", 40, 2.25},    {NULL, 0, 0}};
+static const KeyDef row4[] = {{"shift", 225, 2.25}, {"Z", 29, 1}, {"X", 27, 1},    {"C", 6, 1},
+                              {"V", 25, 1},         {"B", 5, 1},  {"N", 17, 1},    {"M", 16, 1},
+                              {"<\n,", 54, 1},      {">\n.", 55, 1}, {"?\n/", 56, 1}, {"shift", 229, 2.75},
+                              {NULL, 0, 0}};
+static const KeyDef row5[] = {{"fn", 0, 1},       {"control", 224, 1}, {"option", 226, 1}, {"⌘", 227, 1.25},
+                              {"", 44, 5.5},      {"⌘", 231, 1.25}, {"enter", 88, 1}, {"◀", 80, 1},
+                              {"", K_UPDOWN, 1},  {"▶", 79, 1},   {NULL, 0, 0}};
+static int is_modifier(unsigned u) {
+    return u >= 224 && u <= 231;
+}
+
+typedef struct {
+    CGRect r;
+    const char *label;
+    unsigned usage;
+    int down, held, used, latched, small;
+} Key;
+
+@interface PTDeckView : UIView
+@end
+@implementation PTDeckView {
+    Key _k[96];
+    int _n;
+    CGRect _keyboard, _pad, _button;
+    NSMutableDictionary<NSValue *, NSNumber *> *_touchKey; /* touch -> key index, -1 trackpad, -2 trackpad button */
+    UITouch *_padFinger;
+    CGPoint _padLast, _padStart;
+    NSTimeInterval _padStartTime;
+    BOOL _padMoved, _padScroll;
+    unsigned _buttons;
+    double _fx, _fy, _fw;
+}
+- (instancetype)initWithFrame:(CGRect)f {
+    if ((self = [super initWithFrame:f])) {
+        self.opaque = YES;
+        self.multipleTouchEnabled = YES;
+        self.contentMode = UIViewContentModeRedraw;
+        _touchKey = [NSMutableDictionary new];
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect b = self.bounds;
+    CGFloat W = b.size.width, H = b.size.height;
+    CGFloat kw = W * 0.92, u = kw / 15;
+    CGFloat rows = 0.6 + 5; /* the function row is shorter */
+    if (u * rows > H * 0.6) {
+        u = H * 0.6 / rows;
+        kw = u * 15;
+    }
+    CGFloat x0 = (W - kw) / 2, y0 = H * 0.06 + 4;
+    _keyboard = CGRectMake(x0 - u * 0.15, y0 - u * 0.15, kw + u * 0.3, u * rows + u * 0.3);
+    const KeyDef *all[] = {fnrow, row1, row2, row3, row4, row5};
+    _n = 0;
+    CGFloat y = y0;
+    for (int r = 0; r < 6; r++) {
+        CGFloat h = r == 0 ? u * 0.6 : u, x = x0;
+        for (const KeyDef *d = all[r]; d->label; d++) {
+            CGRect cell = CGRectMake(x, y, d->w * u, h);
+            x += d->w * u;
+            if (d->usage == K_UPDOWN) { /* inverted T: up over down in one cell */
+                CGRect top, bottom;
+                CGRectDivide(cell, &top, &bottom, h / 2, CGRectMinYEdge);
+                _k[_n++] = (Key){.r = top, .label = "▲", .usage = 82, .small = 1};
+                _k[_n++] = (Key){.r = bottom, .label = "▼", .usage = 81, .small = 1};
+                continue;
+            }
+            _k[_n++] = (Key){.r = cell, .label = d->label, .usage = d->usage, .small = r == 0};
+        }
+        y += h;
+    }
+    /* The trackpad, small and centered, with its button below */
+    CGFloat top = CGRectGetMaxY(_keyboard) + H * 0.05, room = H * 0.95 - top;
+    CGFloat tw = fmin(W * 0.34, room / (0.62 + 0.04 + 0.17) * 1.0), th = tw * 0.62, bh = tw * 0.17;
+    CGFloat ty = top + (room - (th + tw * 0.04 + bh)) / 2;
+    _pad = CGRectMake(floor((W - tw) / 2), floor(ty), floor(tw), floor(th));
+    _button = CGRectMake(_pad.origin.x, floor(CGRectGetMaxY(_pad) + tw * 0.04), _pad.size.width, floor(bh));
+    [self setNeedsDisplay];
+}
+- (void)drawKey:(Key *)k unit:(CGFloat)u {
+    CGRect r = CGRectInset(k->r, u * 0.045, u * 0.045);
+    UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:u * 0.08];
+    BOOL lit = k->down || k->latched;
+    [rgb(lit ? 0x3E4246 : 0x1A1B1D, 0.94) setFill];
+    [p fill];
+    /* the translucent top: a lighter band along the upper edge */
+    CGContextRef g = UIGraphicsGetCurrentContext();
+    CGContextSaveGState(g);
+    [p addClip];
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGFloat c[] = {1, 1, 1, lit ? 0.16 : 0.10, 1, 1, 1, 0};
+    CGFloat at[] = {0, 1};
+    CGGradientRef gr = CGGradientCreateWithColorComponents(cs, c, at, 2);
+    CGContextDrawLinearGradient(g, gr, r.origin, CGPointMake(r.origin.x, CGRectGetMidY(r)), 0);
+    CGGradientRelease(gr);
+    CGColorSpaceRelease(cs);
+    CGContextRestoreGState(g);
+    [rgb(0x000000, 0.7) setStroke];
+    p.lineWidth = 0.75;
+    [p stroke];
+    if (k->latched) { /* a held modifier: a small light, as Caps Lock's */
+        CGFloat d = u * 0.09;
+        [rgb(0x7CFF8A, 0.9) setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(r.origin.x + d, r.origin.y + d, d, d)] fill];
+    }
+    NSString *s = [NSString stringWithUTF8String:k->label];
+    if (!s.length)
+        return;
+    BOOL word = s.length > 2 && ![s containsString:@"\n"];
+    CGFloat size = k->small || word ? u * 0.2 : [s containsString:@"\n"] ? u * 0.22 : u * 0.32;
+    NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
+    ps.alignment = word ? NSTextAlignmentLeft : NSTextAlignmentCenter;
+    ps.lineSpacing = 0;
+    NSDictionary *at2 = @{
+        NSFontAttributeName : [UIFont systemFontOfSize:size weight:UIFontWeightMedium],
+        NSForegroundColorAttributeName : rgb(0xD9DCDF, 0.92),
+        NSParagraphStyleAttributeName : ps
+    };
+    CGRect tr = CGRectInset(r, u * 0.12, 0);
+    CGSize ts = [s boundingRectWithSize:tr.size options:NSStringDrawingUsesLineFragmentOrigin attributes:at2 context:nil].size;
+    tr.origin.y = word ? CGRectGetMaxY(r) - ts.height - u * 0.08 : CGRectGetMidY(r) - ts.height / 2;
+    tr.size.height = ts.height;
+    [s drawInRect:tr withAttributes:at2];
+}
+- (void)drawRect:(CGRect)dirty {
+    (void)dirty;
+    CGContextRef g = UIGraphicsGetCurrentContext();
+    CGRect b = self.bounds;
+    titanium(g, b, NO);
+    /* the hinge: a dark band along the top edge */
+    CGFloat hh = fmax(5, b.size.height * 0.025);
+    [rgb(0x2C2E30, 1) setFill];
+    UIRectFill(CGRectMake(0, 0, b.size.width, hh));
+    [rgb(0x6A6D70, 1) setFill];
+    UIRectFill(CGRectMake(0, hh, b.size.width, 1));
+    /* the keyboard well */
+    UIBezierPath *well = [UIBezierPath bezierPathWithRoundedRect:_keyboard cornerRadius:4];
+    [rgb(0x0C0C0D, 0.85) setFill];
+    [well fill];
+    CGFloat u = _keyboard.size.width / 15.3;
+    for (int i = 0; i < _n; i++)
+        [self drawKey:&_k[i] unit:u];
+    /* trackpad and button, a shade darker than the deck, inset */
+    UIBezierPath *pad = [UIBezierPath bezierPathWithRoundedRect:_pad cornerRadius:3];
+    [rgb(0xB4B8BB, 1) setFill];
+    [pad fill];
+    [rgb(0x7E8286, 1) setStroke];
+    pad.lineWidth = 1;
+    [pad stroke];
+    BOOL pressed = (_buttons & 1) != 0;
+    UIBezierPath *btn = [UIBezierPath bezierPathWithRoundedRect:_button cornerRadius:3];
+    [rgb(pressed ? 0x9DA1A4 : 0xBDC1C4, 1) setFill];
+    [btn fill];
+    [rgb(0x7E8286, 1) setStroke];
+    btn.lineWidth = 1;
+    [btn stroke];
+}
+- (int)keyAt:(CGPoint)p {
+    for (int i = 0; i < _n; i++)
+        if (CGRectContainsPoint(_k[i].r, p))
+            return i;
+    return -100;
+}
+- (void)releaseLatched {
+    for (int i = 0; i < _n; i++)
+        if (_k[i].latched) {
+            _k[i].latched = 0;
+            send_key(_k[i].usage, 0);
+        }
+}
+- (void)keyDown:(int)i {
+    Key *k = &_k[i];
+    if (!k->usage)
+        return;
+    if (is_modifier(k->usage)) {
+        if (k->latched) { /* tapped again: up */
+            k->latched = 0;
+            send_key(k->usage, 0);
+            return;
+        }
+        k->held = 1;
+        k->used = 0;
+    } else
+        for (int j = 0; j < _n; j++)
+            if (_k[j].held)
+                _k[j].used = 1;
+    k->down = 1;
+    send_key(k->usage, 1);
+}
+- (void)keyUp:(int)i {
+    Key *k = &_k[i];
+    if (!k->down)
+        return;
+    k->down = 0;
+    if (is_modifier(k->usage)) {
+        k->held = 0;
+        if (k->used)
+            send_key(k->usage, 0);
+        else
+            k->latched = 1; /* a tap: down until the next key */
+        return;
+    }
+    send_key(k->usage, 0);
+    [self releaseLatched];
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    for (UITouch *t in touches) {
+        CGPoint p = [t locationInView:self];
+        NSValue *key = [NSValue valueWithNonretainedObject:t];
+        if (CGRectContainsPoint(CGRectInset(_button, -6, -6), p)) {
+            _touchKey[key] = @-2;
+            _buttons |= 1;
+            send_relative(0, 0, _buttons, 0);
+        } else if (CGRectContainsPoint(CGRectInset(_pad, -6, -6), p)) {
+            _touchKey[key] = @-1;
+            if (!_padFinger) {
+                _padFinger = t;
+                _padLast = _padStart = p;
+                _padStartTime = t.timestamp;
+                _padMoved = _padScroll = NO;
+            } else
+                _padScroll = YES; /* a second finger: scroll */
+        } else {
+            int i = [self keyAt:p];
+            if (i < 0)
+                continue;
+            _touchKey[key] = @(i);
+            [self keyDown:i];
+        }
+    }
+    [self setNeedsDisplay];
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    if (!_padFinger || ![touches containsObject:_padFinger])
+        return;
+    CGPoint p = [_padFinger locationInView:self];
+    double dx = p.x - _padLast.x, dy = p.y - _padLast.y;
+    _padLast = p;
+    if (hypot(p.x - _padStart.x, p.y - _padStart.y) > 6)
+        _padMoved = YES;
+    if (_padScroll) {
+        _fw += dy / 8;
+        int w = (int)_fw;
+        _fw -= w;
+        if (w)
+            send_relative(0, 0, _buttons, w);
+        return;
+    }
+    double gain = 1.6 + 0.08 * fmin(30, hypot(dx, dy)); /* faster swipes go further */
+    _fx += dx * gain;
+    _fy += dy * gain;
+    int ix = (int)_fx, iy = (int)_fy;
+    _fx -= ix;
+    _fy -= iy;
+    if (ix || iy)
+        send_relative(ix, iy, _buttons, 0);
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    for (UITouch *t in touches) {
+        NSValue *key = [NSValue valueWithNonretainedObject:t];
+        NSNumber *n = _touchKey[key];
+        if (!n)
+            continue;
+        [_touchKey removeObjectForKey:key];
+        int i = n.intValue;
+        if (i == -2) {
+            _buttons &= ~1u;
+            send_relative(0, 0, _buttons, 0);
+            [self releaseLatched];
+        } else if (i == -1) {
+            if (t == _padFinger) {
+                BOOL tap = !_padMoved && !_padScroll && t.timestamp - _padStartTime < 0.25;
+                _padFinger = nil;
+                if (tap) { /* tap to click */
+                    send_relative(0, 0, _buttons | 1, 0);
+                    send_relative(0, 0, _buttons, 0);
+                    [self releaseLatched];
+                }
+            }
+        } else
+            [self keyUp:i];
+    }
+    [self setNeedsDisplay];
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self touchesEnded:touches withEvent:event];
+}
+@end
+
+// --- the machine's window -------------------------------------------------------------------------------------------
+/* The guest's screen, the toolbar (keyboard, PowerBook, menu), and on a big (near-square) screen the PowerBook look:
+ * the lid above the fold, the deck below. */
+static BOOL big_screen(UIView *v) {
+    if (getenv("PT_IOS_BOOK") && atoi(getenv("PT_IOS_BOOK")))
+        return YES;
+    CGRect s = v.window.windowScene.screen.bounds;
+    if (CGRectIsEmpty(s))
+        s = UIScreen.mainScreen.bounds;
+    return fmin(s.size.width, s.size.height) / fmax(s.size.width, s.size.height) > 0.7;
+}
 @interface PTViewController : UIViewController
 @property(nonatomic, strong) PTMetalView *metalView;
 @property(nonatomic, strong) PTPresenter *presenter;
 @property(nonatomic, strong) UILabel *status;
+@property(nonatomic, strong) PTLidView *lid;
+@property(nonatomic, strong) PTDeckView *deck;
+@property(nonatomic, strong) UIVisualEffectView *bar;
+@property(nonatomic, strong) UIStackView *barStack;
+@property(nonatomic, strong) UIButton *keyboardButton, *bookButton, *menuButton;
+@property(nonatomic) BOOL bookMode;
 @end
 @implementation PTViewController
+- (UIButton *)barButton:(NSString *)symbol action:(SEL)action {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIImageSymbolConfiguration *c = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightMedium];
+    [b setImage:[UIImage systemImageNamed:symbol withConfiguration:c] forState:UIControlStateNormal];
+    b.tintColor = UIColor.whiteColor;
+    [b.widthAnchor constraintEqualToConstant:40].active = YES;
+    [b.heightAnchor constraintEqualToConstant:40].active = YES;
+    if (action)
+        [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
 - (void)loadView {
+    UIView *root = [[UIView alloc] initWithFrame:CGRectZero];
+    root.backgroundColor = UIColor.blackColor;
+    self.view = root;
+    self.lid = [[PTLidView alloc] initWithFrame:CGRectZero];
+    self.deck = [[PTDeckView alloc] initWithFrame:CGRectZero];
     self.metalView = [[PTMetalView alloc] initWithFrame:CGRectZero];
-    self.view = self.metalView;
+    [root addSubview:self.lid];
+    [root addSubview:self.deck];
+    [root addSubview:self.metalView];
     self.status = [UILabel new];
     self.status.textColor = UIColor.lightGrayColor;
     self.status.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
@@ -497,12 +925,160 @@ static void send_key(unsigned usage, int pressed) {
     self.status.textAlignment = NSTextAlignmentCenter;
     self.status.text = @"Ptolemy is starting...";
     self.status.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:self.status];
+    [self.metalView addSubview:self.status];
     [NSLayoutConstraint activateConstraints:@[
-        [self.status.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [self.status.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
-        [self.status.widthAnchor constraintLessThanOrEqualToAnchor:self.view.widthAnchor multiplier:0.9],
+        [self.status.centerXAnchor constraintEqualToAnchor:self.metalView.centerXAnchor],
+        [self.status.centerYAnchor constraintEqualToAnchor:self.metalView.centerYAnchor],
+        [self.status.widthAnchor constraintLessThanOrEqualToAnchor:self.metalView.widthAnchor multiplier:0.9],
     ]];
+    /* The toolbar */
+    self.keyboardButton = [self barButton:@"keyboard" action:@selector(toggleKeyboard)];
+    self.bookButton = [self barButton:@"laptopcomputer" action:@selector(toggleBook)];
+    self.menuButton = [self barButton:@"ellipsis.circle" action:nil];
+    self.menuButton.showsMenuAsPrimaryAction = YES;
+    __weak PTViewController *weak = self;
+    self.menuButton.menu = [UIMenu menuWithChildren:@[
+        [UIAction actionWithTitle:@"Hide Toolbar"
+                            image:[UIImage systemImageNamed:@"eye.slash"]
+                       identifier:nil
+                          handler:^(UIAction *a) {
+                              (void)a;
+                              [weak hideBar];
+                          }],
+        [UIAction actionWithTitle:@"Quit Ptolemy"
+                            image:[UIImage systemImageNamed:@"power"]
+                       identifier:nil
+                          handler:^(UIAction *a) {
+                              (void)a;
+                              [weak confirmQuit];
+                          }],
+    ]];
+    self.bar = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+    self.bar.layer.cornerRadius = 12;
+    self.bar.clipsToBounds = YES;
+    self.barStack = [[UIStackView alloc] initWithArrangedSubviews:@[ self.keyboardButton, self.bookButton, self.menuButton ]];
+    self.barStack.spacing = 2;
+    self.barStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.bar.contentView addSubview:self.barStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.barStack.leadingAnchor constraintEqualToAnchor:self.bar.contentView.leadingAnchor constant:4],
+        [self.barStack.trailingAnchor constraintEqualToAnchor:self.bar.contentView.trailingAnchor constant:-4],
+        [self.barStack.topAnchor constraintEqualToAnchor:self.bar.contentView.topAnchor constant:4],
+        [self.barStack.bottomAnchor constraintEqualToAnchor:self.bar.contentView.bottomAnchor constant:-4],
+    ]];
+    [root addSubview:self.bar];
+    /* Four fingers tap: the toolbar back */
+    UITapGestureRecognizer *four = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(showBar)];
+    four.numberOfTouchesRequired = 4;
+    [root addGestureRecognizer:four];
+    self.bookMode = [NSUserDefaults.standardUserDefaults boolForKey:@"PTBookMode"];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGRect b = self.view.bounds;
+    BOOL big = big_screen(self.view), book = self.bookMode && big;
+    self.bookButton.hidden = !big;
+    self.keyboardButton.hidden = book; /* the deck has its keyboard */
+    self.lid.hidden = self.deck.hidden = !book;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    if (book) {
+        CGFloat half = floor(b.size.height / 2); /* the fold */
+        self.lid.frame = CGRectMake(0, 0, b.size.width, half);
+        self.deck.frame = CGRectMake(0, half, b.size.width, b.size.height - half);
+        self.metalView.frame = self.lid.screenRect;
+        [self.lid setNeedsDisplay];
+        self.barStack.axis = UILayoutConstraintAxisHorizontal;
+    } else {
+        self.metalView.frame = b;
+        self.barStack.axis = b.size.width > b.size.height ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
+    }
+    CGSize s = [self.bar systemLayoutSizeFittingSize:UILayoutFittingCompressedSize];
+    CGRect f;
+    if (book) /* bottom right of the deck, beside the trackpad */
+        f = CGRectMake(b.size.width - s.width - 12 - safe.right, b.size.height - s.height - 12 - safe.bottom, s.width, s.height);
+    else if (self.barStack.axis == UILayoutConstraintAxisVertical) /* the right edge, where the image leaves room */
+        f = CGRectMake(b.size.width - s.width - 6 - safe.right, (b.size.height - s.height) / 2, s.width, s.height);
+    else
+        f = CGRectMake(b.size.width - s.width - 12 - safe.right, b.size.height - s.height - 12 - safe.bottom, s.width, s.height);
+    self.bar.frame = f;
+    [self.view bringSubviewToFront:self.bar];
+}
+- (void)toggleKeyboard {
+    [self.metalView keyboard:nil];
+}
+- (void)toggleBook {
+    self.bookMode = !self.bookMode;
+    [NSUserDefaults.standardUserDefaults setBool:self.bookMode forKey:@"PTBookMode"];
+    if (self.metalView.wantsKeyboard)
+        [self.metalView keyboard:nil]; /* the deck takes over from the on-screen keyboard */
+    [self setNeedsUpdateOfSupportedInterfaceOrientations];
+    if (self.bookMode) { /* held open like a laptop: the fold across the screen */
+        UIWindowSceneGeometryPreferencesIOS *p =
+            [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskPortrait];
+        [self.view.window.windowScene requestGeometryUpdateWithPreferences:p
+                                                              errorHandler:^(NSError *e) {
+                                                                  (void)e;
+                                                              }];
+    }
+    [UIView animateWithDuration:0.25
+                     animations:^{
+                         [self.view setNeedsLayout];
+                         [self.view layoutIfNeeded];
+                     }];
+}
+- (void)hideBar {
+    [UIView animateWithDuration:0.2
+        animations:^{
+            self.bar.alpha = 0;
+        }
+        completion:^(BOOL f) {
+            (void)f;
+            self.bar.hidden = YES;
+        }];
+    UILabel *hint = [UILabel new];
+    hint.text = @"Tap with four fingers to show the toolbar";
+    hint.textColor = UIColor.whiteColor;
+    hint.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
+    hint.textAlignment = NSTextAlignmentCenter;
+    hint.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    hint.layer.cornerRadius = 8;
+    hint.clipsToBounds = YES;
+    [hint sizeToFit];
+    hint.frame = CGRectInset(hint.frame, -12, -8);
+    hint.center = CGPointMake(CGRectGetMidX(self.view.bounds), CGRectGetMaxY(self.view.bounds) - 60);
+    [self.view addSubview:hint];
+    [UIView animateWithDuration:0.4
+        delay:2.5
+        options:0
+        animations:^{
+            hint.alpha = 0;
+        }
+        completion:^(BOOL f) {
+            (void)f;
+            [hint removeFromSuperview];
+        }];
+}
+- (void)showBar {
+    self.bar.hidden = NO;
+    [UIView animateWithDuration:0.2
+                     animations:^{
+                         self.bar.alpha = 1;
+                     }];
+}
+- (void)confirmQuit {
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:@"Quit Ptolemy?"
+                         message:@"The machine stops at once, as if its power were cut. Shut down Mac OS X first "
+                                 @"(Apple menu > Shut Down) so that nothing on its disk is lost."
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Quit"
+                                          style:UIAlertActionStyleDestructive
+                                        handler:^(UIAlertAction *x) {
+                                            (void)x;
+                                            exit(0);
+                                        }]];
+    [self presentViewController:a animated:YES completion:nil];
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
@@ -518,7 +1094,11 @@ static void send_key(unsigned usage, int pressed) {
     return UIRectEdgeAll; /* edge swipes go to the guest first */
 }
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
-    return UIInterfaceOrientationMaskLandscape;
+    if (!self.isViewLoaded || !self.view.window)
+        return UIInterfaceOrientationMaskAllButUpsideDown;
+    if (!big_screen(self.view))
+        return UIInterfaceOrientationMaskLandscape;
+    return self.bookMode ? UIInterfaceOrientationMaskPortrait : UIInterfaceOrientationMaskAllButUpsideDown;
 }
 - (void)say:(NSString *)text {
     self.status.hidden = text == nil;
@@ -527,6 +1107,7 @@ static void send_key(unsigned usage, int pressed) {
 @end
 
 static PTViewController *controller;
+static UIWindow *main_window;
 
 // --- stand_window.h, for firmware.c ---------------------------------------------------------------------------------
 void pt_stand_window_ready(void) { /* devices and the input queue exist: show the machine */
@@ -553,24 +1134,168 @@ int pt_stand_window_main(PtStandWindow *w) {
     return rc;
 }
 
-// --- the app -------------------------------------------------------------------------------------------------------
+// --- machines -------------------------------------------------------------------------------------------------------
+/* Documents (the Files app: On My iPhone > Ptolemy):
+ *   Machines/<name>/       one machine: its disk (*.sparsebundle), nvram.bin, machine.plist (cd: a disc's file name
+ *                          in Documents, boot-cd, ram-mb), and optional ptolemy-env.txt / ptolemy-args.txt
+ *   *.iso, *.cdr, *.toast  discs, shared by every machine
+ *   ptolemy-env.txt        optional, for every machine
+ *   session.log            the engine's output of the last run */
 static NSString *documents(void) {
     return NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
 }
-/* The first file in Documents with one of the extensions (a .sparsebundle is a folder). */
-static NSString *find(NSArray<NSString *> *extensions) {
-    NSString *docs = documents();
-    for (NSString *name in [[NSFileManager.defaultManager contentsOfDirectoryAtPath:docs error:nil]
+static NSString *machines_dir(void) {
+    return [documents() stringByAppendingPathComponent:@"Machines"];
+}
+static NSArray<NSString *> *disc_extensions(void) {
+    return @[ @"iso", @"cdr", @"toast" ];
+}
+static NSArray<NSString *> *discs(void) {
+    NSMutableArray *r = [NSMutableArray new];
+    for (NSString *name in [[NSFileManager.defaultManager contentsOfDirectoryAtPath:documents() error:nil]
+                 sortedArrayUsingSelector:@selector(localizedStandardCompare:)])
+        if ([disc_extensions() containsObject:name.pathExtension.lowercaseString])
+            [r addObject:name];
+    return r;
+}
+static NSString *first_with(NSString *dir, NSString *ext) {
+    for (NSString *name in [[NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]
                  sortedArrayUsingSelector:@selector(compare:)])
-        if ([extensions containsObject:name.pathExtension.lowercaseString])
-            return [docs stringByAppendingPathComponent:name];
+        if ([name.pathExtension.lowercaseString isEqualToString:ext])
+            return [dir stringByAppendingPathComponent:name];
     return nil;
 }
-/* The guest's screen mode: the display's aspect at 768 lines, its width a multiple of 64 (as the Mac window rounds it),
- * when the engine knows such a mode; else 1024 x 768. */
-static void choose_mode(void) {
+/* A blank sparse bundle, as `hdiutil create -type SPARSEBUNDLE -layout NONE` makes it: 8 MiB bands, made as written. */
+static BOOL make_sparsebundle(NSString *path, uint64_t bytes, NSError **err) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm createDirectoryAtPath:[path stringByAppendingPathComponent:@"bands"]
+            withIntermediateDirectories:YES
+                             attributes:nil
+                                  error:err])
+        return NO;
+    NSString *plist = [NSString
+        stringWithFormat:@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                         @"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                         @"\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                         @"<plist version=\"1.0\">\n<dict>\n"
+                         @"\t<key>CFBundleInfoDictionaryVersion</key>\n\t<string>6.0</string>\n"
+                         @"\t<key>band-size</key>\n\t<integer>8388608</integer>\n"
+                         @"\t<key>bundle-backingstore-version</key>\n\t<integer>1</integer>\n"
+                         @"\t<key>diskimage-bundle-type</key>\n\t<string>com.apple.diskimage.sparsebundle</string>\n"
+                         @"\t<key>size</key>\n\t<integer>%llu</integer>\n"
+                         @"</dict>\n</plist>\n",
+                         (unsigned long long)bytes];
+    return [plist writeToFile:[path stringByAppendingPathComponent:@"Info.plist"] atomically:YES encoding:NSUTF8StringEncoding error:err] &&
+           [plist writeToFile:[path stringByAppendingPathComponent:@"Info.bckup"] atomically:YES encoding:NSUTF8StringEncoding error:err] &&
+           [fm createFileAtPath:[path stringByAppendingPathComponent:@"token"] contents:[NSData data] attributes:nil];
+}
+static uint64_t sparsebundle_size(NSString *path) {
+    NSString *t = [NSString stringWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"] encoding:NSUTF8StringEncoding error:nil];
+    NSRange k = [t rangeOfString:@"<key>size</key>"];
+    if (!t || k.location == NSNotFound)
+        return 0;
+    NSScanner *s = [NSScanner scannerWithString:[t substringFromIndex:NSMaxRange(k)]];
+    [s scanUpToString:@"<integer>" intoString:nil];
+    [s scanString:@"<integer>" intoString:nil];
+    unsigned long long v = 0;
+    [s scanUnsignedLongLong:&v];
+    return v;
+}
+
+@interface PTMachine : NSObject
+@property(nonatomic, copy) NSString *dir;
+@property(nonatomic, strong) NSMutableDictionary *settings;
+@end
+@implementation PTMachine
++ (NSArray<PTMachine *> *)all {
+    NSMutableArray *r = [NSMutableArray new];
+    for (NSString *name in [[NSFileManager.defaultManager contentsOfDirectoryAtPath:machines_dir() error:nil]
+                 sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) {
+        BOOL dir = NO;
+        NSString *p = [machines_dir() stringByAppendingPathComponent:name];
+        if (![name hasPrefix:@"."] && [NSFileManager.defaultManager fileExistsAtPath:p isDirectory:&dir] && dir)
+            [r addObject:[[PTMachine alloc] initWithDir:p]];
+    }
+    return r;
+}
+- (instancetype)initWithDir:(NSString *)dir {
+    if ((self = [super init])) {
+        _dir = dir;
+        _settings = [NSMutableDictionary dictionaryWithContentsOfFile:[dir stringByAppendingPathComponent:@"machine.plist"]]
+                        ?: [NSMutableDictionary new];
+    }
+    return self;
+}
+- (NSString *)name {
+    return self.dir.lastPathComponent;
+}
+- (NSString *)disk {
+    return first_with(self.dir, @"sparsebundle");
+}
+- (NSString *)cd { /* the inserted disc's path, if it is still in Documents */
+    NSString *n = self.settings[@"cd"];
+    NSString *p = n.length ? [documents() stringByAppendingPathComponent:n] : nil;
+    return p && [NSFileManager.defaultManager fileExistsAtPath:p] ? p : nil;
+}
+- (BOOL)bootCD {
+    return [self.settings[@"boot-cd"] boolValue];
+}
+- (int)ramMB {
+    int v = [self.settings[@"ram-mb"] intValue];
+    return v ? v : 1024;
+}
+- (void)save {
+    [self.settings writeToFile:[self.dir stringByAppendingPathComponent:@"machine.plist"] atomically:YES];
+}
+- (NSString *)summary {
+    NSString *d = self.disk;
+    uint64_t sz = d ? sparsebundle_size(d) : 0;
+    NSMutableArray *parts = [NSMutableArray new];
+    [parts addObject:d ? [NSString stringWithFormat:@"%.0f GB disk", sz / 1e9] : @"no disk"];
+    [parts addObject:[NSString stringWithFormat:@"%d MB", self.ramMB]];
+    NSString *cd = self.cd;
+    if (cd)
+        [parts addObject:[NSString stringWithFormat:@"%@ %@", self.bootCD ? @"booting" : @"disc", cd.lastPathComponent]];
+    return [parts componentsJoinedByString:@" · "];
+}
+@end
+
+/* Before machines: a disk in Documents itself becomes a machine of its own (with the NVRAM, and the disc inserted). */
+static void migrate(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *docs = documents();
+    for (NSString *name in [fm contentsOfDirectoryAtPath:docs error:nil]) {
+        if (![name.pathExtension.lowercaseString isEqualToString:@"sparsebundle"])
+            continue;
+        NSString *dir = [machines_dir() stringByAppendingPathComponent:name.stringByDeletingPathExtension];
+        if ([fm fileExistsAtPath:dir])
+            continue;
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        [fm moveItemAtPath:[docs stringByAppendingPathComponent:name] toPath:[dir stringByAppendingPathComponent:name] error:nil];
+        NSString *nv = [docs stringByAppendingPathComponent:@"nvram.bin"];
+        if ([fm fileExistsAtPath:nv])
+            [fm moveItemAtPath:nv toPath:[dir stringByAppendingPathComponent:@"nvram.bin"] error:nil];
+        PTMachine *m = [[PTMachine alloc] initWithDir:dir];
+        NSString *disc = discs().firstObject;
+        if (disc) {
+            m.settings[@"cd"] = disc;
+            m.settings[@"boot-cd"] = @YES;
+        }
+        m.settings[@"ram-mb"] = @2048;
+        [m save];
+        fprintf(stderr, "ptolemy (iOS): %s is now the machine %s\n", name.UTF8String, dir.lastPathComponent.UTF8String);
+    }
+}
+
+/* The guest's screen mode: on a big screen the TiBook's 1152 x 768; else the display's aspect at 768 lines, its width a
+ * multiple of 64 (as the Mac window rounds it), when the engine knows such a mode; else 1024 x 768. */
+static void choose_mode(BOOL big) {
     if (getenv("PT_EDID_MODE"))
         return;
+    if (big && pt_boot_mode("1152x768")) {
+        setenv("PT_EDID_MODE", "1152x768", 1);
+        return;
+    }
     CGSize b = UIScreen.mainScreen.bounds.size;
     double aspect = fmax(b.width, b.height) / fmin(b.width, b.height);
     char m[32];
@@ -591,39 +1316,43 @@ static void read_env(NSString *path) {
             setenv([l substringToIndex:eq.location].UTF8String, [l substringFromIndex:eq.location + 1].UTF8String, 1);
     }
 }
+static BOOL jit_on(void);
 #if !TARGET_OS_SIMULATOR
 int pt_jit_debugged(void); /* epicycle/jit.c */
+#endif
+static BOOL jit_on(void) {
+#if TARGET_OS_SIMULATOR
+    return YES; /* the Simulator runs the app as a Mac process */
+#else
+    return pt_jit_debugged() != 0;
+#endif
+}
 /* JIT comes from a debugger attaching (StikDebug): until then the engine cannot run, so wait for it. */
 static void wait_for_jit(void) {
-    if (pt_jit_debugged())
+    if (jit_on())
         return;
     fprintf(stderr, "ptolemy (iOS): waiting for JIT (StikDebug)\n");
-    fflush(stderr);
     __block UIAlertController *a = nil;
     dispatch_async(dispatch_get_main_queue(), ^{
         a = [UIAlertController
             alertControllerWithTitle:@"Waiting for JIT"
                              message:@"Open StikDebug and enable JIT for Ptolemy. On iOS 26 with TXM, choose the "
-                                     @"script universal.js. Ptolemy starts the machine once JIT is on."
+                                     @"script universal.js. The machine starts once JIT is on."
                       preferredStyle:UIAlertControllerStyleAlert];
         [controller presentViewController:a animated:YES completion:nil];
     });
-    while (!pt_jit_debugged())
+    while (!jit_on())
         usleep(250000);
     fprintf(stderr, "ptolemy (iOS): JIT is on\n");
     dispatch_sync(dispatch_get_main_queue(), ^{
         [a dismissViewControllerAnimated:NO completion:nil];
     });
 }
-#endif
 static void *engine(void *arg) {
-    (void)arg;
-#if !TARGET_OS_SIMULATOR
+    PTMachine *m = (__bridge_transfer PTMachine *)arg;
     wait_for_jit();
-#endif
-    NSString *docs = documents();
     NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:@"ptolemy-engine"];
-    NSString *given = [NSString stringWithContentsOfFile:[docs stringByAppendingPathComponent:@"ptolemy-args.txt"]
+    NSString *given = [NSString stringWithContentsOfFile:[m.dir stringByAppendingPathComponent:@"ptolemy-args.txt"]
                                                 encoding:NSUTF8StringEncoding
                                                    error:nil];
     NSString *problem = nil;
@@ -635,20 +1364,22 @@ static void *engine(void *arg) {
         }
     } else {
         NSString *rom = [NSBundle.mainBundle pathForResource:@"openbios-ppc" ofType:nil];
-        NSString *disk = find(@[ @"sparsebundle" ]), *cd = find(@[ @"iso", @"cdr", @"toast" ]);
+        NSString *disk = m.disk, *cd = m.cd;
         if (!rom)
             problem = @"The app has no firmware (openbios-ppc): build it with PT_IOS_ROM set.";
         else if (!disk)
-            problem = @"No disk: copy the machine's Tiger.sparsebundle into Ptolemy's folder in the Files app "
-                      @"(On My iPhone > Ptolemy), then open Ptolemy again.";
+            problem = [NSString stringWithFormat:@"%@ has no disk (.sparsebundle in its folder).", m.name];
         else {
             [args addObjectsFromArray:@[
-                @"--rom", rom, @"--radeon-fast", @"--disk", disk, @"--ram-mb", @(getenv("PT_IOS_RAM_MB") ?: "2048"),
-                @"--audio", @"--nvram", [docs stringByAppendingPathComponent:@"nvram.bin"], @"--of", @"auto-boot?=true",
+                @"--rom", rom, @"--radeon-fast", @"--disk", disk, @"--ram-mb",
+                @(getenv("PT_IOS_RAM_MB") ?: [NSString stringWithFormat:@"%d", m.ramMB].UTF8String), @"--audio",
+                @"--nvram", [m.dir stringByAppendingPathComponent:@"nvram.bin"], @"--of", @"auto-boot?=true",
                 @"--network-user", @"--window", @"--seconds", @"0", @"--cpu", @"7447a", @"--vram-mb", @"128"
             ]];
             if (cd)
-                [args addObjectsFromArray:@[ @"--cd", cd, @"--boot-cd" ]];
+                [args addObjectsFromArray:@[ @"--cd", cd ]];
+            if (cd && m.bootCD)
+                [args addObject:@"--boot-cd"];
         }
     }
     if (problem) {
@@ -657,7 +1388,7 @@ static void *engine(void *arg) {
         });
         return NULL;
     }
-    fprintf(stderr, "ptolemy (iOS):");
+    fprintf(stderr, "ptolemy (iOS): machine %s:", m.name.UTF8String);
     for (NSString *a in args)
         fprintf(stderr, " %s", a.UTF8String);
     fprintf(stderr, "\n");
@@ -686,9 +1417,460 @@ static void *engine(void *arg) {
     });
     return NULL;
 }
+/* One machine per process (firmware.c's state): the library gives way to the machine's window for good. */
+static void launch(PTMachine *m) {
+    read_env([m.dir stringByAppendingPathComponent:@"ptolemy-env.txt"]);
+    choose_mode(big_screen(main_window.rootViewController.view));
+    controller = [PTViewController new];
+    [UIView transitionWithView:main_window
+                      duration:0.3
+                       options:UIViewAnimationOptionTransitionCrossDissolve
+                    animations:^{
+                        main_window.rootViewController = controller;
+                    }
+                    completion:nil];
+    pthread_t t;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8u << 20);
+    pthread_create(&t, &attr, engine, (__bridge_retained void *)m);
+    pthread_attr_destroy(&attr);
+    pthread_detach(t);
+}
 
-/* The app: the engine's environment and the log at launch; the window and the machine with the scene (iOS 27 stops an
- * app without the scene lifecycle). One scene, one machine. */
+// --- the library: machines, a new machine, discs -------------------------------------------------------------------
+@interface PTNewMachineController : UITableViewController <UIDocumentPickerDelegate>
+@property(nonatomic, copy) void (^done)(void);
+@end
+@implementation PTNewMachineController {
+    UITextField *_name;
+    UISegmentedControl *_size, *_ram;
+    UIButton *_disc;
+    NSString *_chosen;
+}
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"New Machine";
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
+                                                                                          target:self
+                                                                                          action:@selector(cancel)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Create"
+                                                                              style:UIBarButtonItemStyleDone
+                                                                             target:self
+                                                                             action:@selector(create)];
+    _name = [UITextField new];
+    _name.placeholder = @"Tiger";
+    _name.text = @"Tiger";
+    _name.clearButtonMode = UITextFieldViewModeWhileEditing;
+    _name.autocorrectionType = UITextAutocorrectionTypeNo;
+    _size = [[UISegmentedControl alloc] initWithItems:@[ @"10 GB", @"20 GB", @"40 GB", @"80 GB" ]];
+    _size.selectedSegmentIndex = 1;
+    _ram = [[UISegmentedControl alloc] initWithItems:@[ @"512 MB", @"1 GB", @"1.5 GB", @"2 GB" ]];
+    _ram.selectedSegmentIndex = 3;
+    _disc = [UIButton buttonWithType:UIButtonTypeSystem];
+    _disc.showsMenuAsPrimaryAction = YES;
+    _disc.contentHorizontalAlignment = UIControlContentHorizontalAlignmentTrailing;
+    _chosen = discs().firstObject;
+    [self updateDisc];
+}
+- (void)updateDisc {
+    [_disc setTitle:_chosen ?: @"None" forState:UIControlStateNormal];
+    NSMutableArray *items = [NSMutableArray new];
+    __weak PTNewMachineController *weak = self;
+    [items addObject:[UIAction actionWithTitle:@"None"
+                                         image:nil
+                                    identifier:nil
+                                       handler:^(UIAction *a) {
+                                           (void)a;
+                                           [weak choose:nil];
+                                       }]];
+    for (NSString *d in discs())
+        [items addObject:[UIAction actionWithTitle:d
+                                             image:[UIImage systemImageNamed:@"opticaldisc"]
+                                        identifier:nil
+                                           handler:^(UIAction *a) {
+                                               (void)a;
+                                               [weak choose:d];
+                                           }]];
+    [items addObject:[UIAction actionWithTitle:@"Import from Files…"
+                                         image:[UIImage systemImageNamed:@"folder"]
+                                    identifier:nil
+                                       handler:^(UIAction *a) {
+                                           (void)a;
+                                           [weak importDisc];
+                                       }]];
+    _disc.menu = [UIMenu menuWithChildren:items];
+}
+- (void)choose:(NSString *)d {
+    _chosen = d;
+    [self updateDisc];
+}
+- (void)importDisc {
+    NSMutableArray *types = [NSMutableArray arrayWithObject:UTTypeDiskImage];
+    for (NSString *e in disc_extensions()) {
+        UTType *t = [UTType typeWithFilenameExtension:e];
+        if (t)
+            [types addObject:t];
+    }
+    [types addObject:UTTypeData];
+    UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
+    p.delegate = self;
+    [self presentViewController:p animated:YES completion:nil];
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)picker;
+    for (NSURL *u in urls) {
+        NSString *dest = [documents() stringByAppendingPathComponent:u.lastPathComponent];
+        [NSFileManager.defaultManager removeItemAtPath:dest error:nil];
+        NSError *e = nil;
+        if ([NSFileManager.defaultManager moveItemAtURL:u toURL:[NSURL fileURLWithPath:dest] error:&e])
+            _chosen = u.lastPathComponent;
+        else
+            fprintf(stderr, "ptolemy (iOS): import %s: %s\n", u.path.UTF8String, e.localizedDescription.UTF8String);
+    }
+    [self updateDisc];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv {
+    (void)tv;
+    return 4;
+}
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
+    (void)tv;
+    (void)s;
+    return 1;
+}
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s {
+    (void)tv;
+    return @[ @"Name", @"Disk", @"Memory", @"Install Disc" ][(NSUInteger)s];
+}
+- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
+    (void)tv;
+    if (s == 1)
+        return @"A blank disk: it takes space only as Mac OS X writes to it. Erase it with Disk Utility in the "
+               @"installer (Installer menu > Disk Utility), as Mac OS Extended (Journaled).";
+    if (s == 3)
+        return @"Discs are the .iso, .cdr and .toast files in Ptolemy's folder (Files: On My iPhone > Ptolemy). "
+               @"The machine starts from the disc until you choose otherwise in the library.";
+    return nil;
+}
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    (void)tv;
+    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    c.selectionStyle = UITableViewCellSelectionStyleNone;
+    UIView *v = @[ _name, _size, _ram, _disc ][(NSUInteger)ip.section];
+    if (ip.section == 3) {
+        c.textLabel.text = @"Disc";
+    }
+    v.translatesAutoresizingMaskIntoConstraints = NO;
+    [c.contentView addSubview:v];
+    UILayoutGuide *m = c.contentView.layoutMarginsGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [v.trailingAnchor constraintEqualToAnchor:m.trailingAnchor],
+        [v.centerYAnchor constraintEqualToAnchor:c.contentView.centerYAnchor],
+        ip.section == 3 ? [v.leadingAnchor constraintEqualToAnchor:m.leadingAnchor constant:60]
+                        : [v.leadingAnchor constraintEqualToAnchor:m.leadingAnchor],
+        [c.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:48],
+    ]];
+    return c;
+}
+- (void)cancel {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)create {
+    NSString *name = [_name.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    name = [[name componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/:"]]
+        componentsJoinedByString:@"-"];
+    if (!name.length || [name hasPrefix:@"."])
+        name = @"Tiger";
+    NSString *dir = [machines_dir() stringByAppendingPathComponent:name];
+    for (int i = 2; [NSFileManager.defaultManager fileExistsAtPath:dir]; i++)
+        dir = [machines_dir() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@ %d", name, i]];
+    static const uint64_t gb[] = {10, 20, 40, 80};
+    static const int mb[] = {512, 1024, 1536, 2048};
+    NSError *e = nil;
+    if (![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&e] ||
+        !make_sparsebundle([dir stringByAppendingPathComponent:@"Disk.sparsebundle"],
+                           gb[_size.selectedSegmentIndex] * 1000000000ull / 512 * 512, &e)) {
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Can't make the machine"
+                                                                   message:e.localizedDescription
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:a animated:YES completion:nil];
+        return;
+    }
+    PTMachine *m = [[PTMachine alloc] initWithDir:dir];
+    m.settings[@"ram-mb"] = @(mb[_ram.selectedSegmentIndex]);
+    if (_chosen) {
+        m.settings[@"cd"] = _chosen;
+        m.settings[@"boot-cd"] = @YES;
+    }
+    [m save];
+    void (^done)(void) = self.done;
+    [self dismissViewControllerAnimated:YES completion:done];
+}
+@end
+
+@interface PTLibraryController : UITableViewController <UIDocumentPickerDelegate>
+@end
+@implementation PTLibraryController {
+    NSArray<PTMachine *> *_machines;
+    NSTimer *_jitTimer;
+    BOOL _jit;
+}
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Ptolemy";
+    self.navigationController.navigationBar.prefersLargeTitles = YES;
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
+                                                                                           target:self
+                                                                                           action:@selector(newMachine)];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"opticaldisc"]
+                                                                            style:UIBarButtonItemStylePlain
+                                                                           target:self
+                                                                           action:@selector(importDisc)];
+    _jit = jit_on();
+    _jitTimer = [NSTimer scheduledTimerWithTimeInterval:1
+                                                repeats:YES
+                                                  block:^(NSTimer *t) {
+                                                      (void)t;
+                                                      BOOL now = jit_on();
+                                                      if (now != self->_jit) {
+                                                          self->_jit = now;
+                                                          [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:0]
+                                                                        withRowAnimation:UITableViewRowAnimationFade];
+                                                      }
+                                                  }];
+    [self reload];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self reload];
+}
+- (void)reload {
+    _machines = [PTMachine all];
+    [self.tableView reloadData];
+}
+- (void)newMachine {
+    PTNewMachineController *n = [PTNewMachineController new];
+    __weak PTLibraryController *weak = self;
+    n.done = ^{
+        [weak reload];
+    };
+    [self presentViewController:[[UINavigationController alloc] initWithRootViewController:n] animated:YES completion:nil];
+}
+- (void)importDisc {
+    UIDocumentPickerViewController *p =
+        [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[ UTTypeDiskImage, UTTypeData ] asCopy:YES];
+    p.delegate = self;
+    [self presentViewController:p animated:YES completion:nil];
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)picker;
+    for (NSURL *u in urls) {
+        NSString *dest = [documents() stringByAppendingPathComponent:u.lastPathComponent];
+        [NSFileManager.defaultManager removeItemAtPath:dest error:nil];
+        [NSFileManager.defaultManager moveItemAtURL:u toURL:[NSURL fileURLWithPath:dest] error:nil];
+    }
+    [self reload];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv {
+    (void)tv;
+    return 2;
+}
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
+    (void)tv;
+    return s == 0 ? 1 : (NSInteger)MAX(_machines.count, 1);
+}
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s {
+    (void)tv;
+    return s == 1 ? @"Machines" : nil;
+}
+- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
+    (void)tv;
+    return s == 1 ? @"Tap a machine to start it; touch and hold for its disc, memory and more. Add discs with the disc "
+                    @"button, or copy them into Ptolemy's folder (Files: On My iPhone > Ptolemy)."
+                  : nil;
+}
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    (void)tv;
+    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    c.detailTextLabel.numberOfLines = 0;
+    c.textLabel.numberOfLines = 0;
+    if (ip.section == 0) {
+        c.selectionStyle = UITableViewCellSelectionStyleNone;
+#if TARGET_OS_SIMULATOR
+        c.textLabel.text = @"Simulator";
+        c.detailTextLabel.text = @"No JIT needed here.";
+        c.imageView.image = [UIImage systemImageNamed:@"checkmark.circle.fill"];
+        c.imageView.tintColor = UIColor.systemGreenColor;
+#else
+        c.textLabel.text = _jit ? @"JIT is on" : @"JIT is off";
+        c.detailTextLabel.text = _jit ? @"Machines run at full speed."
+                                      : @"Machines need JIT. Turn on LocalDevVPN, open StikDebug, tap Enable JIT and "
+                                        @"pick Ptolemy (iOS 26 with TXM: with the script universal.js). This updates "
+                                        @"by itself.";
+        c.imageView.image = [UIImage systemImageNamed:_jit ? @"bolt.circle.fill" : @"exclamationmark.triangle.fill"];
+        c.imageView.tintColor = _jit ? UIColor.systemGreenColor : UIColor.systemOrangeColor;
+#endif
+        return c;
+    }
+    if (!_machines.count) {
+        c.textLabel.text = @"New Machine…";
+        c.textLabel.textColor = c.tintColor;
+        c.detailTextLabel.text = @"A blank disk and the install disc, to install Mac OS X.";
+        c.imageView.image = [UIImage systemImageNamed:@"plus.circle"];
+        return c;
+    }
+    PTMachine *m = _machines[(NSUInteger)ip.row];
+    c.textLabel.text = m.name;
+    c.detailTextLabel.text = m.summary;
+    c.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    c.imageView.image = [UIImage systemImageNamed:@"desktopcomputer"];
+    c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return c;
+}
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [tv deselectRowAtIndexPath:ip animated:YES];
+    if (ip.section != 1)
+        return;
+    if (!_machines.count) {
+        [self newMachine];
+        return;
+    }
+    PTMachine *m = _machines[(NSUInteger)ip.row];
+    if (jit_on()) {
+        launch(m);
+        return;
+    }
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:@"JIT isn't enabled"
+                         message:@"Ptolemy needs JIT to run a machine. Open StikDebug, tap Enable JIT and pick "
+                                 @"Ptolemy (on iOS 26 with TXM, with the script universal.js). You can start now and "
+                                 @"the machine waits for it."
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Start and Wait"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *x) {
+                                            (void)x;
+                                            launch(m);
+                                        }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tv
+    contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)ip
+                                        point:(CGPoint)pt {
+    (void)tv;
+    (void)pt;
+    if (ip.section != 1 || !_machines.count)
+        return nil;
+    PTMachine *m = _machines[(NSUInteger)ip.row];
+    __weak PTLibraryController *weak = self;
+    return [UIContextMenuConfiguration
+        configurationWithIdentifier:nil
+                    previewProvider:nil
+                     actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
+                         (void)suggested;
+                         NSMutableArray *discItems = [NSMutableArray new];
+                         for (NSString *d in discs()) {
+                             UIAction *x = [UIAction actionWithTitle:d
+                                                               image:nil
+                                                          identifier:nil
+                                                             handler:^(UIAction *a) {
+                                                                 (void)a;
+                                                                 m.settings[@"cd"] = d;
+                                                                 [m save];
+                                                                 [weak reload];
+                                                             }];
+                             x.state = [m.settings[@"cd"] isEqual:d] ? UIMenuElementStateOn : UIMenuElementStateOff;
+                             [discItems addObject:x];
+                         }
+                         UIAction *eject = [UIAction actionWithTitle:@"Eject"
+                                                               image:[UIImage systemImageNamed:@"eject"]
+                                                          identifier:nil
+                                                             handler:^(UIAction *a) {
+                                                                 (void)a;
+                                                                 [m.settings removeObjectForKey:@"cd"];
+                                                                 [m save];
+                                                                 [weak reload];
+                                                             }];
+                         [discItems addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[ eject ]]];
+                         UIAction *boot = [UIAction actionWithTitle:@"Start from Disc"
+                                                              image:[UIImage systemImageNamed:@"opticaldiscdrive"]
+                                                         identifier:nil
+                                                            handler:^(UIAction *a) {
+                                                                (void)a;
+                                                                m.settings[@"boot-cd"] = @(!m.bootCD);
+                                                                [m save];
+                                                                [weak reload];
+                                                            }];
+                         boot.state = m.bootCD ? UIMenuElementStateOn : UIMenuElementStateOff;
+                         NSMutableArray *ram = [NSMutableArray new];
+                         for (NSNumber *v in @[ @512, @1024, @1536, @2048 ]) {
+                             UIAction *x = [UIAction actionWithTitle:[NSString stringWithFormat:@"%@ MB", v]
+                                                               image:nil
+                                                          identifier:nil
+                                                             handler:^(UIAction *a) {
+                                                                 (void)a;
+                                                                 m.settings[@"ram-mb"] = v;
+                                                                 [m save];
+                                                                 [weak reload];
+                                                             }];
+                             x.state = m.ramMB == v.intValue ? UIMenuElementStateOn : UIMenuElementStateOff;
+                             [ram addObject:x];
+                         }
+                         UIAction *del = [UIAction actionWithTitle:@"Delete Machine…"
+                                                             image:[UIImage systemImageNamed:@"trash"]
+                                                        identifier:nil
+                                                           handler:^(UIAction *a) {
+                                                               (void)a;
+                                                               [weak confirmDelete:m];
+                                                           }];
+                         del.attributes = UIMenuElementAttributesDestructive;
+                         return [UIMenu menuWithTitle:m.name
+                                             children:@[
+                                                 [UIAction actionWithTitle:@"Start"
+                                                                     image:[UIImage systemImageNamed:@"play.fill"]
+                                                                identifier:nil
+                                                                   handler:^(UIAction *a) {
+                                                                       (void)a;
+                                                                       launch(m);
+                                                                   }],
+                                                 [UIMenu menuWithTitle:@"Disc" image:[UIImage systemImageNamed:@"opticaldisc"] identifier:nil options:0 children:discItems],
+                                                 boot,
+                                                 [UIMenu menuWithTitle:@"Memory" image:[UIImage systemImageNamed:@"memorychip"] identifier:nil options:0 children:ram],
+                                                 del
+                                             ]];
+                     }];
+}
+- (void)confirmDelete:(PTMachine *)m {
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:@"Delete %@?", m.name]
+                         message:@"Its disk and everything on it are deleted for good. Discs stay."
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Delete"
+                                          style:UIAlertActionStyleDestructive
+                                        handler:^(UIAlertAction *x) {
+                                            (void)x;
+                                            [NSFileManager.defaultManager removeItemAtPath:m.dir error:nil];
+                                            [self reload];
+                                        }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return UIInterfaceOrientationMaskAllButUpsideDown;
+}
+@end
+
+/* The app: the engine's environment and the log at launch; the library, then one machine, with the scene (iOS 27
+ * stops an app without the scene lifecycle). */
 @interface PTAppDelegate : UIResponder <UIApplicationDelegate>
 @end
 @implementation PTAppDelegate
@@ -696,10 +1878,11 @@ static void *engine(void *arg) {
     (void)app;
     (void)options;
     NSString *docs = documents();
-    [NSFileManager.defaultManager createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil];
+    [NSFileManager.defaultManager createDirectoryAtPath:machines_dir() withIntermediateDirectories:YES attributes:nil error:nil];
     freopen([docs stringByAppendingPathComponent:@"session.log"].fileSystemRepresentation, "w", stderr);
     setvbuf(stderr, NULL, _IOLBF, 0);
     fprintf(stderr, "ptolemy (iOS): launched, Documents %s\n", docs.fileSystemRepresentation);
+    migrate();
     /* The product's environment (InstallCore.swift), less what iOS has no use for */
     setenv("PT_POINTER_V2", "1", 0);
     setenv("PT_R1_UX", "1", 0);
@@ -711,7 +1894,6 @@ static void *engine(void *arg) {
     setenv("PT_STATS", "1", 0);
     setenv("PT_STATS_EVERY", "10", 0);
     read_env([docs stringByAppendingPathComponent:@"ptolemy-env.txt"]);
-    choose_mode();
     [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback
                                           mode:AVAudioSessionModeDefault
                                        options:AVAudioSessionCategoryOptionMixWithOthers
@@ -741,19 +1923,25 @@ static void *engine(void *arg) {
     if (![scene isKindOfClass:[UIWindowScene class]])
         return;
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
-    controller = [PTViewController new];
-    self.window.rootViewController = controller;
+    main_window = self.window;
+    if (controller) /* a machine runs: its window again */
+        self.window.rootViewController = controller;
+    else {
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[PTLibraryController new]];
+        nav.navigationBar.prefersLargeTitles = YES;
+        self.window.rootViewController = nav;
+    }
+    self.window.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     [self.window makeKeyAndVisible];
-    static int started;
-    if (started++)
-        return; /* one machine per process */
-    pthread_t t;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 8u << 20);
-    pthread_create(&t, &attr, engine, NULL);
-    pthread_attr_destroy(&attr);
-    pthread_detach(t);
+    /* PT_IOS_MACHINE=<name>: start that machine at once (testing) */
+    const char *auto_start = getenv("PT_IOS_MACHINE");
+    if (auto_start && !controller) {
+        for (PTMachine *m in [PTMachine all])
+            if ([m.name isEqualToString:@(auto_start)]) {
+                launch(m);
+                break;
+            }
+    }
 }
 @end
 
