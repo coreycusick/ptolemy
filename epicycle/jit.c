@@ -250,10 +250,24 @@ int pt_jit_debugged(void) {
 /* TXM, by StikDebug's rule (ProcessInfo+TXM.swift): iOS 27 on all but iPad8,11/12; iOS 26 on iPhone15,2 (iPad14,5)
  * and later. There mprotect may answer RX and the kernel still kill the process when the code runs, so the
  * debugger's region is asked for at once. PT_JIT_TXM=0/1 decides instead. */
-static int pt_jit_txm(void) {
+/* A debugger attached right now (P_TRACED): on TXM, StikDebug stays attached while universal.js runs, until the
+ * engine detaches it; CS_DEBUGGED alone only says one attached once. */
+int pt_jit_traced(void) {
+    struct kinfo_proc kp;
+    size_t len = sizeof kp;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    memset(&kp, 0, sizeof kp);
+    if (sysctl(mib, 4, &kp, &len, NULL, 0))
+        return 0;
+    return (kp.kp_proc.p_flag & 0x00000800 /* P_TRACED */) != 0;
+}
+int pt_jit_txm(void) { /* once per process; the app asks too */
+    static int known = -1;
+    if (known >= 0)
+        return known;
     const char *o = getenv("PT_JIT_TXM");
     if (o && *o)
-        return atoi(o) != 0;
+        return known = atoi(o) != 0;
     char ver[32] = {0};
     size_t len = sizeof ver - 1;
     int major = sysctlbyname("kern.osproductversion", ver, &len, NULL, 0) ? 0 : atoi(ver);
@@ -274,7 +288,7 @@ static int pt_jit_txm(void) {
         }
     }
     fprintf(stderr, "ptolemy: TXM %s (iOS %s, %s)\n", txm ? "yes" : "no", ver, m);
-    return txm;
+    return known = txm;
 }
 #endif
 #ifdef PT_JIT_TXM
@@ -327,6 +341,11 @@ static uint32_t *mirror_alloc(size_t n) {
             "seconds.\n",
             txm ? "TXM" : "execute permission refused (", txm ? "" : strerror(e), txm ? "" : ") though JIT is on", n >> 20);
     fflush(stderr);
+    if (!pt_jit_traced()) { /* the request would be a breakpoint nobody catches: the process killed */
+        fprintf(stderr, "ptolemy: no debugger is attached now: StikDebug enabled JIT without running universal.js "
+                        "for Ptolemy (StikDebug: Settings > Always Run Scripts, and universal.js as Ptolemy's script)\n");
+        return MAP_FAILED;
+    }
     void *x = pt_jit26_prepare(NULL, n);
     if (!x) {
         fprintf(stderr, "ptolemy: the debugger gave no JIT region (is StikDebug running universal.js for Ptolemy?)\n");

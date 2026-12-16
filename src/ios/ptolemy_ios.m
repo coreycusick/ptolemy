@@ -3144,15 +3144,32 @@ static BOOL jit_on(void);
 #if !TARGET_OS_SIMULATOR
 int pt_jit_debugged(void); /* epicycle/jit.c */
 #endif
+#if !TARGET_OS_SIMULATOR
+int pt_jit_txm(void), pt_jit_traced(void); /* epicycle/jit.c */
+#endif
+/* JIT on: a debugger attached once (CS_DEBUGGED); on a TXM phone it must still be attached, running universal.js,
+ * to prepare the code memory when the machine starts. */
 static BOOL jit_on(void) {
     if (getenv("PT_IOS_NO_JIT") && atoi(getenv("PT_IOS_NO_JIT")))
         return NO;
 #if TARGET_OS_SIMULATOR
     return YES; /* the Simulator runs the app as a Mac process */
 #else
-    return pt_jit_debugged() != 0;
+    return pt_jit_debugged() && (!pt_jit_txm() || pt_jit_traced());
 #endif
 }
+/* StikDebug attached and let go without its script, on a TXM phone: JIT looks on but cannot be used. */
+static BOOL jit_without_script(void) {
+#if TARGET_OS_SIMULATOR
+    return NO;
+#else
+    return pt_jit_debugged() && pt_jit_txm() && !pt_jit_traced();
+#endif
+}
+static NSString *const no_script_text =
+    @"StikDebug attached without its script. On this phone (TXM) it must run universal.js for Ptolemy: in StikDebug, "
+    @"Settings > turn on Always Run Scripts, assign universal.js to Ptolemy, then quit Ptolemy and tap Enable JIT "
+    @"again.";
 /* JIT comes from a debugger attaching (StikDebug): until then the engine cannot run, so wait for it. */
 static void wait_for_jit(void) {
     if (jit_on())
@@ -3162,8 +3179,9 @@ static void wait_for_jit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         a = [UIAlertController
             alertControllerWithTitle:@"Waiting for JIT"
-                             message:@"Open StikDebug and enable JIT for Ptolemy. On iOS 26 with TXM, choose the "
-                                     @"script universal.js. The machine starts once JIT is on."
+                             message:jit_without_script() ? no_script_text
+                                                       : @"Open StikDebug and enable JIT for Ptolemy. On iOS 26 with TXM, choose the "
+                                                         @"script universal.js. The machine starts once JIT is on."
                       preferredStyle:UIAlertControllerStyleAlert];
         [controller presentViewController:a animated:YES completion:nil];
     });
@@ -3858,8 +3876,9 @@ static void launch(PTMachine *m) {
         c.imageView.image = [UIImage systemImageNamed:@"checkmark.circle.fill"];
         c.imageView.tintColor = UIColor.systemGreenColor;
 #else
-        c.textLabel.text = _jit ? @"JIT is on" : @"JIT is off";
-        c.detailTextLabel.text = _jit ? @"Machines run at full speed."
+        c.textLabel.text = _jit ? @"JIT is on" : jit_without_script() ? @"JIT needs StikDebug's script" : @"JIT is off";
+        c.detailTextLabel.text = _jit                  ? @"Machines run at full speed."
+                                 : jit_without_script() ? no_script_text
                                       : @"Without JIT, machines run in the interpreter, much slower. Turn on "
                                         @"LocalDevVPN, open StikDebug, tap Enable JIT and pick Ptolemy (iOS 26 with "
                                         @"TXM: with the script universal.js). This updates by itself.";
@@ -3927,8 +3946,8 @@ static void launch(PTMachine *m) {
         return;
     }
     UIAlertController *a = [UIAlertController
-        alertControllerWithTitle:@"JIT isn't enabled"
-                         message:@"Without JIT the machine runs in the interpreter, many times slower: enough to look "
+        alertControllerWithTitle:jit_without_script() ? @"JIT needs StikDebug's script" : @"JIT isn't enabled"
+                         message:jit_without_script() ? [no_script_text stringByAppendingString:@"\n\nOr start now without JIT (the interpreter, much slower)."] : @"Without JIT the machine runs in the interpreter, many times slower: enough to look "
                                  @"around, too slow for an install or everyday use. To enable JIT, turn on LocalDevVPN, "
                                  @"open StikDebug, tap Enable JIT and pick Ptolemy (iOS 26 with TXM: with the script "
                                  @"universal.js)."
