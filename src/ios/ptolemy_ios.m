@@ -138,6 +138,9 @@ static PtInputSink sink;
 /* The guest's image in its view: 0 fit (whole multiples when that is close), 1 whole multiples only, 2 stretch to
  * fill, 3 actual pixels (one guest pixel to one of the screen's, centered) */
 static _Atomic int scale_mode;
+/* Touches on the guest's screen: 0 a touchscreen (the pointer goes where the finger is), 1 a trackpad (the finger
+ * moves the pointer; tap clicks, tap and drag drags, two fingers tap a right click and drag to scroll) */
+static _Atomic int pointer_mode;
 
 // --- the guest's display -------------------------------------------------------------------------------------------
 /* US layout: an ASCII character of the on-screen keyboard as a USB HID usage (page 7) and whether it needs Shift. */
@@ -180,6 +183,27 @@ static void send_key(unsigned usage, int pressed) {
     unsigned _buttons;
     UITouch *_finger;
     CGPoint _last;
+    CGPoint _tpLast, _tpStart; /* trackpad: the finger's last place and where it went down */
+    NSTimeInterval _tpTime;
+    BOOL _tpMoved, _tpDragging, _tapPending;
+    unsigned _tapGen;
+    double _fx, _fy, _fw;
+}
+/* The guest's mouse, relative (the trackpad), as the deck's trackpad sends it. */
+- (void)relative:(int)dx dy:(int)dy buttons:(unsigned)b wheel:(int)w {
+    if (!sink.send)
+        return;
+    PtInputEvent e = {.type = PT_INPUT_RELATIVE, .buttons = b, .x = dx, .y = dy, .wheel = w};
+    sink.send(sink.opaque, &e);
+}
+- (void)scroll:(UIPanGestureRecognizer *)g { /* two fingers drag: the wheel */
+    CGPoint t = [g translationInView:self];
+    [g setTranslation:CGPointZero inView:self];
+    _fw += t.y / 8;
+    int w = (int)_fw;
+    _fw -= w;
+    if (w)
+        [self relative:0 dy:0 buttons:0 wheel:w];
 }
 + (Class)layerClass {
     return [CAMetalLayer class];
@@ -199,6 +223,11 @@ static void send_key(unsigned usage, int pressed) {
     UITapGestureRecognizer *three = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(keyboard:)];
     three.numberOfTouchesRequired = 3;
     [self addGestureRecognizer:three];
+    UIPanGestureRecognizer *scroll = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(scroll:)];
+    scroll.minimumNumberOfTouches = 2;
+    scroll.maximumNumberOfTouches = 2;
+    scroll.cancelsTouchesInView = NO;
+    [self addGestureRecognizer:scroll];
     UIHoverGestureRecognizer *hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hover:)];
     [self addGestureRecognizer:hover]; /* a mouse or trackpad pointer moving with no button */
     return self;
@@ -224,19 +253,76 @@ static void send_key(unsigned usage, int pressed) {
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (_finger || event.allTouches.count > 1)
         return;
+    if (atomic_load(&pointer_mode) == 1 && touches.anyObject.type == UITouchTypeDirect) {
+        _finger = touches.anyObject;
+        _tpLast = _tpStart = [_finger locationInView:self];
+        _tpTime = _finger.timestamp;
+        _tpMoved = NO;
+        if (_tapPending) { /* a tap, then down again at once: drag with the button held */
+            _tapPending = NO;
+            _tapGen++;
+            _tpDragging = YES;
+            _buttons = 1;
+            [self relative:0 dy:0 buttons:1 wheel:0];
+        }
+        return;
+    }
     _finger = touches.anyObject;
     _buttons = (event.buttonMask & UIEventButtonMaskSecondary) ? 2 : 1;
     [self sendPoint:[_finger locationInView:self]];
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
-    if (_finger && [touches containsObject:_finger])
-        [self sendPoint:[_finger locationInView:self]];
+    if (!_finger || ![touches containsObject:_finger])
+        return;
+    if (atomic_load(&pointer_mode) == 1 && _finger.type == UITouchTypeDirect) {
+        CGPoint p = [_finger locationInView:self];
+        double dx = p.x - _tpLast.x, dy = p.y - _tpLast.y;
+        _tpLast = p;
+        if (hypot(p.x - _tpStart.x, p.y - _tpStart.y) > 6)
+            _tpMoved = YES;
+        if (event.allTouches.count > 1)
+            return; /* two fingers: the scroll */
+        double gain = 1.6 + 0.08 * fmin(30, hypot(dx, dy)); /* faster swipes go further */
+        _fx += dx * gain;
+        _fy += dy * gain;
+        int ix = (int)_fx, iy = (int)_fy;
+        _fx -= ix;
+        _fy -= iy;
+        if (ix || iy)
+            [self relative:ix dy:iy buttons:_tpDragging ? 1 : 0 wheel:0];
+        return;
+    }
+    [self sendPoint:[_finger locationInView:self]];
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
     if (!_finger || ![touches containsObject:_finger])
         return;
+    if (atomic_load(&pointer_mode) == 1 && _finger.type == UITouchTypeDirect) {
+        BOOL tap = !_tpMoved && _finger.timestamp - _tpTime < 0.25 && event.allTouches.count <= 1;
+        _finger = nil;
+        if (_tpDragging) {
+            _tpDragging = NO;
+            _buttons = 0;
+            [self relative:0 dy:0 buttons:0 wheel:0];
+            return;
+        }
+        if (tap) { /* a click, unless the finger comes down again soon (a drag) */
+            _tapPending = YES;
+            unsigned gen = ++_tapGen;
+            __weak PTMetalView *weak = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                PTMetalView *v = weak;
+                if (!v || !v->_tapPending || v->_tapGen != gen)
+                    return;
+                v->_tapPending = NO;
+                [v relative:0 dy:0 buttons:1 wheel:0];
+                [v relative:0 dy:0 buttons:0 wheel:0];
+            });
+        }
+        return;
+    }
     CGPoint p = [_finger locationInView:self];
     _finger = nil;
     _buttons = 0;
@@ -253,6 +339,12 @@ static void send_key(unsigned usage, int pressed) {
     if (g.state != UIGestureRecognizerStateRecognized)
         return;
     _finger = nil;
+    if (atomic_load(&pointer_mode) == 1) { /* trackpad: where the pointer is */
+        _tpDragging = NO;
+        [self relative:0 dy:0 buttons:2 wheel:0];
+        [self relative:0 dy:0 buttons:0 wheel:0];
+        return;
+    }
     CGPoint p = [g locationInView:self];
     _buttons = 2;
     [self sendPoint:p];
@@ -1850,6 +1942,9 @@ static NSArray<NSArray<NSString *> *> *size_choices(void) {
         [r addObject:@[ m, [m stringByReplacingOccurrencesOfString:@"x" withString:@" \u00D7 "] ]];
     return r;
 }
+static NSArray<NSArray<NSString *> *> *touch_choices(void) {
+    return @[ @[ @"touchscreen", @"Touchscreen" ], @[ @"trackpad", @"Trackpad" ] ];
+}
 static NSArray<NSArray<NSString *> *> *nic_choices(void) {
     return @[ @[ @"rtl", @"Realtek RTL8139" ], @[ @"gmac", @"Apple GMAC" ] ];
 }
@@ -1925,6 +2020,9 @@ static NSString *choice_name(NSArray<NSArray<NSString *> *> *list, NSString *key
 }
 - (NSString *)scaling {
     return self.settings[@"scaling"] ?: @"fit";
+}
+- (NSString *)touch {
+    return self.settings[@"touch"] ?: @"touchscreen";
 }
 - (BOOL)useJIT { /* off: always the interpreter */
     id v = self.settings[@"jit"];
@@ -3019,7 +3117,27 @@ static NSArray<UIMenuElement *> *screen_menu_items(UIViewController *vc) {
                                         }];
     if (CGRectIsNull(controller.customScreen))
         bezel.attributes = UIMenuElementAttributesDisabled;
+    NSMutableArray *touch = [NSMutableArray new];
+    int pm = atomic_load(&pointer_mode);
+    NSArray *tc = touch_choices();
+    for (NSUInteger i = 0; i < tc.count; i++) {
+        NSString *key = tc[i][0];
+        UIAction *x = [UIAction actionWithTitle:tc[i][1]
+                                          image:[UIImage systemImageNamed:i ? @"rectangle.and.hand.point.up.left" : @"hand.point.up.left"]
+                                     identifier:nil
+                                        handler:^(UIAction *a) {
+                                            (void)a;
+                                            atomic_store(&pointer_mode, (int)i);
+                                            if (running) {
+                                                running.settings[@"touch"] = key;
+                                                [running save];
+                                            }
+                                        }];
+        x.state = (int)i == pm ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [touch addObject:x];
+    }
     return @[
+        [UIMenu menuWithTitle:@"Touch" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:touch],
         [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[ adjust, bezel ]],
         [UIMenu menuWithTitle:@"Scaling" image:[UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right"] identifier:nil options:UIMenuOptionsDisplayInline children:scaling],
         [UIMenu menuWithTitle:title image:[UIImage systemImageNamed:@"aspectratio"] identifier:nil options:0 children:sizes]
@@ -3169,7 +3287,11 @@ static BOOL jit_without_script(void) {
 /* StikDebug's URL (HomeView.handleExternalURL): enable JIT for this app with universal.js, which it would not pick
  * by itself (it runs a script only for an app it knows by name, or one assigned in its app list). The bundle ID is
  * the one the sideloading tool gave, as installed. */
+static void ask_stikdebug_then(UIViewController *vc, void (^failed)(void));
 static void ask_stikdebug(UIViewController *vc) {
+    ask_stikdebug_then(vc, nil);
+}
+static void ask_stikdebug_then(UIViewController *vc, void (^failed)(void)) {
     NSURLComponents *c = [NSURLComponents componentsWithString:@"stikdebug://enable-jit"];
     c.queryItems = @[
         [NSURLQueryItem queryItemWithName:@"bundle-id" value:NSBundle.mainBundle.bundleIdentifier],
@@ -3181,6 +3303,10 @@ static void ask_stikdebug(UIViewController *vc) {
                            completionHandler:^(BOOL ok) {
                                if (ok || !vc)
                                    return;
+                               if (failed) {
+                                   failed();
+                                   return;
+                               }
                                UIAlertController *a = [UIAlertController
                                    alertControllerWithTitle:@"StikDebug didn't open"
                                                     message:@"Install StikDebug and pair it (LocalDevVPN on), then try again."
@@ -3306,6 +3432,7 @@ static void launch(PTMachine *m) {
     if (![m.screenSize isEqualToString:@"auto"] && pt_boot_mode(m.screenSize.UTF8String))
         setenv("PT_EDID_MODE", m.screenSize.UTF8String, 1);
     atomic_store(&scale_mode, scaling_index(m.scaling));
+    atomic_store(&pointer_mode, [m.touch isEqualToString:@"trackpad"] ? 1 : 0);
     choose_mode(big_screen(main_window.rootViewController.view), m.skin->aspect);
     controller = [PTViewController new];
     [controller loadViewIfNeeded];
@@ -3356,8 +3483,8 @@ static void launch(PTMachine *m) {
     UITextField *_name;
     UISegmentedControl *_size, *_ram, *_vram;
     UISwitch *_bootCD, *_network, *_jit;
-    UIButton *_disc, *_cpuButton, *_gpuButton, *_nicButton, *_sizeButton, *_scalingButton;
-    NSString *_chosenDisc, *_cpu, *_gpu, *_nic, *_screenSize, *_scaling;
+    UIButton *_disc, *_cpuButton, *_gpuButton, *_nicButton, *_sizeButton, *_scalingButton, *_touchButton;
+    NSString *_chosenDisc, *_cpu, *_gpu, *_nic, *_screenSize, *_scaling, *_touch;
     UITableViewCell *_deleteCell;
     UITextField *_lidLabel;
     UIButton *_badgeButton;
@@ -3473,6 +3600,12 @@ static void launch(PTMachine *m) {
         if (s2)
             s2->_scaling = k;
     }];
+    _touch = m ? m.touch : @"touchscreen";
+    _touchButton = [self popup:touch_choices() current:_touch set:^(NSString *k) {
+        PTMachineEditController *s2 = weak;
+        if (s2)
+            s2->_touch = k;
+    }];
     _nicButton = [self popup:nic_choices() current:_nic set:^(NSString *k) {
         PTMachineEditController *s2 = weak;
         if (s2)
@@ -3538,7 +3671,8 @@ static void launch(PTMachine *m) {
                     @"the 9000; Mac OS X 10.0 and 10.1 only for the 7500 (64 MB).",
         @"cells" : @[
             [self row:@"Card" control:_gpuButton], [self row:@"Video Memory" control:_vram],
-            [self row:@"Screen Size" control:_sizeButton], [self row:@"Scaling" control:_scalingButton]
+            [self row:@"Screen Size" control:_sizeButton], [self row:@"Scaling" control:_scalingButton],
+            [self row:@"Touch" control:_touchButton]
         ]
     }];
     [_sections addObject:@{
@@ -3777,6 +3911,7 @@ static void launch(PTMachine *m) {
     m.settings[@"jit"] = @(_jit.on);
     m.settings[@"screen-size"] = _screenSize;
     m.settings[@"scaling"] = _scaling;
+    m.settings[@"touch"] = _touch;
     NSString *label = [_lidLabel.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] ?: @"";
     if ([label isEqualToString:m.name] || (!self.machine && !label.length))
         [m.settings removeObjectForKey:@"lid-label"]; /* follows the name */
@@ -3822,6 +3957,8 @@ static void launch(PTMachine *m) {
                                                       BOOL now = jit_on();
                                                       if (now != self->_jit) {
                                                           self->_jit = now;
+                                                          if (now)
+                                                              [self startPending];
                                                           [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:0]
                                                                         withRowAnimation:UITableViewRowAnimationFade];
                                                       }
@@ -3970,6 +4107,29 @@ static void launch(PTMachine *m) {
 }
 /* JIT on: the machine as set (JIT, or the interpreter if its JIT is off). JIT off: a warning first, to start without
  * it (the interpreter, much slower) or, for a JIT machine, to start and wait for it. */
+/* A machine waiting for JIT from StikDebug: started when JIT comes (StikDebug may open Ptolemy again), within 5
+ * minutes. */
+- (void)startPending {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSString *name = [d stringForKey:@"PTPendingStart"];
+    double at = [d doubleForKey:@"PTPendingStartTime"];
+    if (!name || !jit_on() || controller)
+        return;
+    [d removeObjectForKey:@"PTPendingStart"];
+    if (NSDate.date.timeIntervalSince1970 - at > 300)
+        return;
+    for (PTMachine *m in _machines)
+        if ([m.name isEqualToString:name]) {
+            fprintf(stderr, "ptolemy (iOS): JIT came: starting %s\n", name.UTF8String);
+            m.runWithoutJIT = NO;
+            launch(m);
+            return;
+        }
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self startPending];
+}
 - (void)start:(PTMachine *)m {
     BOOL jit = jit_on();
     if (jit) {
@@ -3977,6 +4137,24 @@ static void launch(PTMachine *m) {
         launch(m);
         return;
     }
+#if !TARGET_OS_SIMULATOR
+    /* JIT off for a JIT machine: StikDebug is asked at once, with universal.js; the machine starts when JIT comes. The
+     * warning only if StikDebug can't be opened. */
+    if (m.useJIT && !(getenv("PT_IOS_NO_JIT") && atoi(getenv("PT_IOS_NO_JIT")))) {
+        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+        [d setObject:m.name forKey:@"PTPendingStart"];
+        [d setDouble:NSDate.date.timeIntervalSince1970 forKey:@"PTPendingStartTime"];
+        __weak PTLibraryController *weak = self;
+        ask_stikdebug_then(self, ^{
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:@"PTPendingStart"];
+            [weak warnNoJIT:m];
+        });
+        return;
+    }
+#endif
+    [self warnNoJIT:m];
+}
+- (void)warnNoJIT:(PTMachine *)m {
     UIAlertController *a = [UIAlertController
         alertControllerWithTitle:jit_without_script() ? @"JIT needs StikDebug's script" : @"JIT isn't enabled"
                          message:jit_without_script() ? [no_script_text stringByAppendingString:@"\n\nOr start now without JIT (the interpreter, much slower)."] : @"Without JIT the machine runs in the interpreter, many times slower: enough to look "

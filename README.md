@@ -584,7 +584,11 @@ account (SideStore, AltStore), then enable JIT for it with StikDebug; the app wa
 debugger has attached (on a TXM phone: is still attached, running `universal.js`; StikDebug attaching without its
 script is shown as such in the library, as the request to an absent debugger would kill the app). StikDebug runs a
 script only for apps it knows by name or that are assigned one, so the library's JIT row (and the start warning) asks
-it itself: `stikdebug://enable-jit?bundle-id=<the installed ID>&script-name=universal.js`. On iOS 26 with TXM (A15-class phones and later) a debugged app still may not make its own
+it itself: `stikdebug://enable-jit?bundle-id=<the installed ID>&script-name=universal.js`. Starting a JIT machine
+while JIT is off sends that request at once and starts the machine when JIT comes (within 5 minutes); the warning
+with the interpreter shows only if StikDebug can't be opened. Touch on the guest's screen is a touchscreen or a
+trackpad (per machine, Edit or the Screen menu): as a trackpad one finger moves the pointer, a tap clicks, a tap and
+drag drags, two fingers tap a right click; two fingers drag to scroll in both. On iOS 26 with TXM (A15-class phones and later) a debugged app still may not make its own
 pages executable (mprotect may even answer RX, and the kernel kill the process when the code runs), so on a TXM
 phone (StikDebug's rule: iOS 26 on iPhone15,2 and later, iOS 27 everywhere; `PT_JIT_TXM=0/1` decides instead)
 StikDebug must run the script `universal.js` for Ptolemy: the engine asks it at once (`brk #0xf00d`,
