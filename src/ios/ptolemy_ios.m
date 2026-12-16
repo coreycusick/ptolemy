@@ -1042,6 +1042,7 @@ static BOOL big_screen(UIView *v) {
 @property(nonatomic, strong) UIStackView *barStack;
 @property(nonatomic, strong) UIButton *keyboardButton, *bookButton, *menuButton;
 @property(nonatomic) BOOL bookMode;
+- (void)toast:(NSString *)text seconds:(double)seconds;
 @end
 @implementation PTViewController
 - (UIButton *)barButton:(NSString *)symbol action:(SEL)action {
@@ -1237,6 +1238,31 @@ static BOOL big_screen(UIView *v) {
             [hint removeFromSuperview];
         }];
 }
+- (void)toast:(NSString *)text seconds:(double)seconds {
+    UILabel *hint = [UILabel new];
+    hint.text = text;
+    hint.numberOfLines = 0;
+    hint.textColor = UIColor.whiteColor;
+    hint.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7];
+    hint.textAlignment = NSTextAlignmentCenter;
+    hint.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    hint.layer.cornerRadius = 8;
+    hint.clipsToBounds = YES;
+    CGSize fit = [hint sizeThatFits:CGSizeMake(fmin(420, self.view.bounds.size.width - 40), CGFLOAT_MAX)];
+    hint.frame = CGRectMake(0, 0, fit.width + 24, fit.height + 16);
+    hint.center = CGPointMake(CGRectGetMidX(self.metalView.frame), CGRectGetMinY(self.metalView.frame) + 40 + fit.height / 2);
+    [self.view addSubview:hint];
+    [UIView animateWithDuration:0.4
+        delay:seconds
+        options:0
+        animations:^{
+            hint.alpha = 0;
+        }
+        completion:^(BOOL f) {
+            (void)f;
+            [hint removeFromSuperview];
+        }];
+}
 - (void)showBar {
     self.bar.hidden = NO;
     [UIView animateWithDuration:0.2
@@ -1287,6 +1313,7 @@ static BOOL big_screen(UIView *v) {
 
 static PTViewController *controller;
 static UIWindow *main_window;
+static BOOL run_without_jit; /* this run: the interpreter (--interpreter), no JIT */
 
 // --- stand_window.h, for firmware.c ---------------------------------------------------------------------------------
 void pt_stand_window_ready(void) { /* devices and the input queue exist: show the machine */
@@ -1295,6 +1322,8 @@ void pt_stand_window_ready(void) { /* devices and the input queue exist: show th
         controller.presenter = [[PTPresenter alloc] initWithView:controller.metalView];
         if (!controller.presenter)
             [controller say:@"Metal is not available"];
+        else if (run_without_jit)
+            [controller toast:@"JIT isn't enabled: the machine runs in the interpreter, much slower" seconds:6];
     });
 }
 void pt_stand_window_detach(void) { /* the CPU has stopped: the last frame drawn before devices go */
@@ -1412,6 +1441,7 @@ static NSString *choice_name(NSArray<NSArray<NSString *> *> *list, NSString *key
 }
 
 @interface PTMachine : NSObject
+@property(nonatomic) BOOL runWithoutJIT; /* this run only: the interpreter */
 @property(nonatomic, copy) NSString *dir;
 @property(nonatomic, strong) NSMutableDictionary *settings;
 @end
@@ -1470,6 +1500,10 @@ static NSString *choice_name(NSArray<NSArray<NSString *> *> *list, NSString *key
 - (NSString *)nic {
     return self.settings[@"nic"] ?: @"rtl";
 }
+- (BOOL)useJIT { /* off: always the interpreter */
+    id v = self.settings[@"jit"];
+    return v ? [v boolValue] : YES;
+}
 /* The lid's badge: a picture of Badges/ (Documents) by its file name, chosen per machine. */
 - (NSString *)badgePath {
     NSString *n = self.settings[@"badge"];
@@ -1496,6 +1530,8 @@ static NSString *choice_name(NSArray<NSArray<NSString *> *> *list, NSString *key
     [parts addObject:[choice_name(gpu_choices(), self.gpu) stringByReplacingOccurrencesOfString:@"ATI " withString:@""]];
     if (!self.network)
         [parts addObject:@"offline"];
+    if (!self.useJIT)
+        [parts addObject:@"no JIT"];
     NSString *cd = self.cd;
     if (cd)
         [parts addObject:[NSString stringWithFormat:@"%@ %@", self.bootCD ? @"booting" : @"disc", cd.lastPathComponent]];
@@ -2272,6 +2308,8 @@ static BOOL jit_on(void);
 int pt_jit_debugged(void); /* epicycle/jit.c */
 #endif
 static BOOL jit_on(void) {
+    if (getenv("PT_IOS_NO_JIT") && atoi(getenv("PT_IOS_NO_JIT")))
+        return NO;
 #if TARGET_OS_SIMULATOR
     return YES; /* the Simulator runs the app as a Mac process */
 #else
@@ -2301,7 +2339,8 @@ static void wait_for_jit(void) {
 }
 static void *engine(void *arg) {
     PTMachine *m = (__bridge_transfer PTMachine *)arg;
-    wait_for_jit();
+    if (!m.runWithoutJIT)
+        wait_for_jit();
     NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:@"ptolemy-engine"];
     NSString *given = [NSString stringWithContentsOfFile:[m.dir stringByAppendingPathComponent:@"ptolemy-args.txt"]
                                                 encoding:NSUTF8StringEncoding
@@ -2332,6 +2371,8 @@ static void *engine(void *arg) {
                 [args addObjectsFromArray:@[ @"--radeon-id", @"4966" ]];
             else if ([m.gpu isEqualToString:@"7500"])
                 [args addObjectsFromArray:@[ @"--radeon-id", @"5157" ]];
+            if (m.runWithoutJIT) /* no JIT: every instruction interpreted */
+                [args addObject:@"--interpreter"];
             if (m.network) /* the user-mode network: the phone's own connection, NAT */
                 [args addObject:@"--network-user"];
             if (m.network && [m.nic isEqualToString:@"gmac"])
@@ -2381,6 +2422,7 @@ static void *engine(void *arg) {
 /* One machine per process (firmware.c's state): the library gives way to the machine's window for good. */
 static void launch(PTMachine *m) {
     running = m;
+    run_without_jit = m.runWithoutJIT;
     chdir(NSTemporaryDirectory().fileSystemRepresentation); /* the Tools socket is ./.ptolemy-agent/window.PID */
     setenv("PT_AGENT_HOME", ".", 1);
     read_env([m.dir stringByAppendingPathComponent:@"ptolemy-env.txt"]);
@@ -2419,7 +2461,7 @@ static void launch(PTMachine *m) {
     NSMutableArray<NSDictionary *> *_sections; /* title, footer, cells */
     UITextField *_name;
     UISegmentedControl *_size, *_ram, *_vram;
-    UISwitch *_bootCD, *_network;
+    UISwitch *_bootCD, *_network, *_jit;
     UIButton *_disc, *_cpuButton, *_gpuButton, *_nicButton;
     NSString *_chosenDisc, *_cpu, *_gpu, *_nic;
     UITableViewCell *_deleteCell;
@@ -2506,6 +2548,8 @@ static void launch(PTMachine *m) {
     _bootCD.on = m ? m.bootCD : YES;
     _network = [UISwitch new];
     _network.on = m ? m.network : YES;
+    _jit = [UISwitch new];
+    _jit.on = m ? m.useJIT : YES;
     _chosenDisc = m ? m.settings[@"cd"] : discs().firstObject;
     _cpu = m ? m.cpu : @"7447a";
     _gpu = m ? m.gpu : @"9700";
@@ -2577,8 +2621,10 @@ static void launch(PTMachine *m) {
     [_sections addObject:@{
         @"title" : @"Processor and Memory",
         @"footer" : @"Tiger runs on the G3 750, the G4 7400 and the G4 7447A; Panther and Mac OS 9 want the 7400 or the "
-                    @"7455. One processor: without the hypervisor there is no Dual G4.",
-        @"cells" : @[ [self row:@"Processor" control:_cpuButton], [self row:nil control:_ram] ]
+                    @"7455. One processor: without the hypervisor there is no Dual G4. With JIT off the machine always "
+                    @"runs in the interpreter, much slower; with it on, a start without JIT warns and offers the "
+                    @"interpreter.",
+        @"cells" : @[ [self row:@"Processor" control:_cpuButton], [self row:@"JIT" control:_jit], [self row:nil control:_ram] ]
     }];
     [_sections addObject:@{
         @"title" : @"Graphics",
@@ -2819,6 +2865,7 @@ static void launch(PTMachine *m) {
     m.settings[@"vram-mb"] = _vram.selectedSegmentIndex ? @256 : @128;
     m.settings[@"network"] = @(_network.on);
     m.settings[@"nic"] = _nic;
+    m.settings[@"jit"] = @(_jit.on);
     NSString *label = [_lidLabel.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] ?: @"";
     if ([label isEqualToString:m.name] || (!self.machine && !label.length))
         [m.settings removeObjectForKey:@"lid-label"]; /* follows the name */
@@ -2942,9 +2989,9 @@ static void launch(PTMachine *m) {
 #else
         c.textLabel.text = _jit ? @"JIT is on" : @"JIT is off";
         c.detailTextLabel.text = _jit ? @"Machines run at full speed."
-                                      : @"Machines need JIT. Turn on LocalDevVPN, open StikDebug, tap Enable JIT and "
-                                        @"pick Ptolemy (iOS 26 with TXM: with the script universal.js). This updates "
-                                        @"by itself.";
+                                      : @"Without JIT, machines run in the interpreter, much slower. Turn on "
+                                        @"LocalDevVPN, open StikDebug, tap Enable JIT and pick Ptolemy (iOS 26 with "
+                                        @"TXM: with the script universal.js). This updates by itself.";
         c.imageView.image = [UIImage systemImageNamed:_jit ? @"bolt.circle.fill" : @"exclamationmark.triangle.fill"];
         c.imageView.tintColor = _jit ? UIColor.systemGreenColor : UIColor.systemOrangeColor;
 #endif
@@ -2997,24 +3044,40 @@ static void launch(PTMachine *m) {
         [self newMachine];
         return;
     }
-    PTMachine *m = _machines[(NSUInteger)ip.row];
-    if (jit_on()) {
+    [self start:_machines[(NSUInteger)ip.row]];
+}
+/* JIT on: the machine as set (JIT, or the interpreter if its JIT is off). JIT off: a warning first, to start without
+ * it (the interpreter, much slower) or, for a JIT machine, to start and wait for it. */
+- (void)start:(PTMachine *)m {
+    BOOL jit = jit_on();
+    if (jit) {
+        m.runWithoutJIT = !m.useJIT;
         launch(m);
         return;
     }
     UIAlertController *a = [UIAlertController
         alertControllerWithTitle:@"JIT isn't enabled"
-                         message:@"Ptolemy needs JIT to run a machine. Open StikDebug, tap Enable JIT and pick "
-                                 @"Ptolemy (on iOS 26 with TXM, with the script universal.js). You can start now and "
-                                 @"the machine waits for it."
+                         message:@"Without JIT the machine runs in the interpreter, many times slower: enough to look "
+                                 @"around, too slow for an install or everyday use. To enable JIT, turn on LocalDevVPN, "
+                                 @"open StikDebug, tap Enable JIT and pick Ptolemy (iOS 26 with TXM: with the script "
+                                 @"universal.js)."
                   preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Start and Wait"
+    [a addAction:[UIAlertAction actionWithTitle:@"Start Without JIT"
                                           style:UIAlertActionStyleDefault
                                         handler:^(UIAlertAction *x) {
                                             (void)x;
+                                            m.runWithoutJIT = YES;
                                             launch(m);
                                         }]];
+    if (m.useJIT)
+        [a addAction:[UIAlertAction actionWithTitle:@"Start and Wait for JIT"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *x) {
+                                                (void)x;
+                                                m.runWithoutJIT = NO;
+                                                launch(m);
+                                            }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:a animated:YES completion:nil];
 }
 - (UIContextMenuConfiguration *)tableView:(UITableView *)tv
@@ -3094,7 +3157,7 @@ static void launch(PTMachine *m) {
                                                                 identifier:nil
                                                                    handler:^(UIAction *a) {
                                                                        (void)a;
-                                                                       launch(m);
+                                                                       [weak start:m];
                                                                    }],
                                                  [UIAction actionWithTitle:@"Edit\u2026"
                                                                      image:[UIImage systemImageNamed:@"slider.horizontal.3"]

@@ -510,7 +510,10 @@ opens on a library of machines in its Documents folder (Files: On My iPhone > Pt
 and the library imports them from Files. A machine's Edit screen has the desktop's settings: disc and whether to start
 from it, processor (G3 750, G4 7400, 7447A, 7455; one processor without the hypervisor), memory, graphics card (Radeon
 9700, 9000, 7500) and its memory, and the network (the user-mode NAT on the phone's connection, on or off; the Realtek
-card or Apple GMAC). The library shows whether JIT is on and warns before starting a machine without it. The machine's
+card or Apple GMAC). The library shows whether JIT is on. Starting a machine without JIT warns first and offers to run it in the
+interpreter (the engine's `--interpreter`, which sets up no JIT code at all; much slower) or, for a machine set to
+use JIT, to start and wait for it; a machine's JIT switch (Edit) off always runs the interpreter. `PT_IOS_NO_JIT=1`
+makes the app take JIT as off (to try this in the Simulator). The machine's
 toolbar has the on-screen keyboard, a menu (change the disc, Send Files, Install Ptolemy Tools, Shut Down, hide the
 toolbar, quit), and on a big,
 near-square screen
