@@ -511,13 +511,19 @@ and the library imports them from Files. A machine's Edit screen has the desktop
 from it, processor (G3 750, G4 7400, 7447A, 7455; one processor without the hypervisor), memory, graphics card (Radeon
 9700, 9000, 7500) and its memory, and the network (the user-mode NAT on the phone's connection, on or off; the Realtek
 card or Apple GMAC). The library shows whether JIT is on and warns before starting a machine without it. The machine's
-toolbar has the on-screen keyboard, a menu (change the disc, Send Files, hide the toolbar, quit), and on a big,
+toolbar has the on-screen keyboard, a menu (change the disc, Send Files, Install Ptolemy Tools, Shut Down, hide the
+toolbar, quit), and on a big,
 near-square screen
 (an open iPhone Duo) a laptop button: the machine as a PowerBook G4 Titanium held open, its 1152 x 768 screen in the
 lid above the fold and a multi-touch keyboard (a tapped modifier holds for the next key) and trackpad with its button
 on the deck below. Send Files puts the chosen files and folders on a CD (ISO 9660 with Joliet names, written on the
 phone) named "Files" in the drive: the desktop's Send Files needs Ptolemy Tools in the guest, which only the Mac
-installs. Mac OS X holds the drive while a disc is mounted: eject it there before changing discs. `ptolemy-env.txt` (in Documents, or a machine's folder) sets the engine's environment, a
+installs. Mac OS X holds the drive while a disc is mounted: eject it there before changing discs. Install Ptolemy
+Tools puts the desktop's `PtolemyTools.dmg` in the drive as a disc (`tools/build-ios.sh` makes it, an HFS+/ISO hybrid,
+from `/Applications/Ptolemy.app` or `PT_IOS_TOOLS`); its `install.command` installs them for the user. Shut Down then
+asks Mac OS X through Tools, as the desktop does (the engine's Tools socket is relative, `PT_AGENT_HOME=.` in the
+app's temporary folder: a container path is longer than a socket path may be); without Tools it offers Mac OS X's
+shutdown dialog (the power key) or a forced stop. `ptolemy-env.txt` (in Documents, or a machine's folder) sets the engine's environment, a
 machine's `ptolemy-args.txt` its arguments; the run's output is `session.log` in Documents. Not on iOS yet: vmnet
 (the user-mode NAT is used), the web gateway and Antikythera, the camera, `.dmg` media (hdiutil), more than one
 machine per launch or restarting in place (a guest restart ends the run; open the app again).

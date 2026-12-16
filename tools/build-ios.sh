@@ -120,6 +120,23 @@ cat > "$APP/Info.plist" <<PLIST
 PLIST
 ROM=${PT_IOS_ROM:-/Applications/Ptolemy.app/Contents/Resources/openbios-ppc}
 if [ -f "$ROM" ]; then cp -X "$ROM" "$APP/openbios-ppc"; else echo "warning: no firmware at $ROM (PT_IOS_ROM): the app will say so" >&2; fi
+# Ptolemy Tools: the desktop's PtolemyTools.dmg as a disc the app puts in the drive (Install Ptolemy Tools): an HFS+ and
+# ISO 9660/Joliet hybrid, so install.command keeps its mode; with guest/tools/install.command if the medium lacks it.
+TOOLS=${PT_IOS_TOOLS:-/Applications/Ptolemy.app/Contents/Resources/PtolemyTools.dmg}
+if [ -f "$TOOLS" ]; then
+    T=$(mktemp -d /tmp/ptolemy-tools.XXXXXX)
+    mkdir "$T/mnt" "$T/disc"
+    hdiutil attach -quiet -readonly -nobrowse -noverify -mountpoint "$T/mnt" "$TOOLS"
+    for f in "$T/mnt"/*; do cp -R "$f" "$T/disc/"; done
+    hdiutil detach -quiet "$T/mnt"
+    [ -f "$T/disc/install.command" ] || cp guest/tools/install.command "$T/disc/"
+    chmod 755 "$T/disc/install.command"
+    hdiutil makehybrid -quiet -hfs -iso -joliet -default-volume-name "Ptolemy Tools" -o "$APP/PtolemyTools.iso" "$T/disc"
+    rm -rf "$T"
+    echo "== Ptolemy Tools disc from $TOOLS"
+else
+    echo "warning: no Ptolemy Tools at $TOOLS (PT_IOS_TOOLS): Install Ptolemy Tools will say so" >&2
+fi
 # The Simulator runs the app as a Mac process: JIT and the large reservations need no entitlement there, and macOS
 # refuses restricted entitlements on an ad hoc signature ("Security policy issue"). The phone gets them.
 if [ "$SDK" = iphonesimulator ] && [ -z "${PT_IOS_ENTITLEMENTS:-}" ]; then

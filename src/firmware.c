@@ -2829,7 +2829,9 @@ int main(int argc, char **argv) {
         /* A window always offers the host end of Ptolemy Tools, in a private per-process socket; the Tools agent in
          * the guest starts on and keeps Stop visible. */
         static char tools_socket[104];
-        const char *home = getenv("HOME");
+        /* PT_AGENT_HOME: the folder for it in place of HOME (iOS: a relative one, the container's path being longer
+         * than a socket's may be) */
+        const char *home = getenv("PT_AGENT_HOME") ? getenv("PT_AGENT_HOME") : getenv("HOME");
         if (!agent_socket && home &&
             snprintf(tools_socket, sizeof tools_socket, "%s/.ptolemy-agent", home) < (int)sizeof tools_socket) {
             mkdir(tools_socket, 0700);

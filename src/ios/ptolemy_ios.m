@@ -22,8 +22,11 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include "stand_window.h"
 #include "pt_boot_mode.h"
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <pthread.h>
 #include <string.h>
 #include <time.h>
@@ -881,6 +884,8 @@ typedef struct {
 // --- the machine's window -------------------------------------------------------------------------------------------
 static NSArray<UIMenuElement *> *disc_menu_items(UIViewController *vc); /* the toolbar's Disc menu, made when shown */
 static void send_files(UIViewController *vc);
+static void shut_down(UIViewController *vc);
+static void install_tools(UIViewController *vc);
 /* The guest's screen, the toolbar (keyboard, PowerBook, menu), and on a big (near-square) screen the PowerBook look:
  * the lid above the fold, the deck below. */
 static BOOL big_screen(UIView *v) {
@@ -956,6 +961,14 @@ static BOOL big_screen(UIView *v) {
                               if (weak)
                                   send_files(weak);
                           }],
+        [UIAction actionWithTitle:@"Install Ptolemy Tools\u2026"
+                            image:[UIImage systemImageNamed:@"wrench.and.screwdriver"]
+                       identifier:nil
+                          handler:^(UIAction *a) {
+                              (void)a;
+                              if (weak)
+                                  install_tools(weak);
+                          }],
         [UIAction actionWithTitle:@"Hide Toolbar"
                             image:[UIImage systemImageNamed:@"eye.slash"]
                        identifier:nil
@@ -963,8 +976,16 @@ static BOOL big_screen(UIView *v) {
                               (void)a;
                               [weak hideBar];
                           }],
-        [UIAction actionWithTitle:@"Quit Ptolemy"
+        [UIAction actionWithTitle:@"Shut Down\u2026"
                             image:[UIImage systemImageNamed:@"power"]
+                       identifier:nil
+                          handler:^(UIAction *a) {
+                              (void)a;
+                              if (weak)
+                                  shut_down(weak);
+                          }],
+        [UIAction actionWithTitle:@"Quit Ptolemy"
+                            image:[UIImage systemImageNamed:@"xmark.circle"]
                        identifier:nil
                           handler:^(UIAction *a) {
                               (void)a;
@@ -1826,6 +1847,164 @@ static void send_files(UIViewController *vc) {
     });
 }
 
+/* Shut Down asks the guest through Ptolemy Tools, as the desktop's does (stand_window_macos.m askGuest): the PTA1
+ * protocol of src/agent.c on the engine's Tools socket, an osascript in the guest; Mac OS X turns the machine off and
+ * the engine stops. Without Tools: Mac OS X's own shutdown dialog (the keyboard's power key), or a forced stop, which is
+ * a pulled plug. */
+static BOOL io_all(int fd, void *b, size_t n, BOOL out) {
+    for (uint8_t *p = b; n;) {
+        ssize_t k = out ? send(fd, p, n, 0) : recv(fd, p, n, 0);
+        if (k <= 0)
+            return NO;
+        p += k;
+        n -= (size_t)k;
+    }
+    return YES;
+}
+static int agent_request(const char *path, uint32_t op, NSData *body, unsigned seconds, NSString **output) {
+    struct sockaddr_un sa = {.sun_family = AF_UNIX};
+    if (strlen(path) >= sizeof sa.sun_path)
+        return -1;
+    strcpy(sa.sun_path, path);
+    int s = socket(AF_UNIX, SOCK_STREAM, 0), one = 1, rc = -1;
+    if (s < 0)
+        return -1;
+    struct timeval tv = {.tv_sec = seconds + 15};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    uint32_t h[4] = {0, htonl(op), htonl((uint32_t)body.length), htonl(seconds)}, r[4];
+    memcpy(h, "PTA1", 4);
+    if (!connect(s, (struct sockaddr *)&sa, sizeof sa) && io_all(s, h, 16, YES) &&
+        io_all(s, (void *)body.bytes, body.length, YES) && io_all(s, r, 16, NO) && !memcmp(r, "PTA1", 4)) {
+        uint32_t kind = ntohl(r[1]), n = ntohl(r[3]);
+        NSMutableData *text = [NSMutableData dataWithLength:n <= 1048576 ? n : 0];
+        if (n <= 1048576 && io_all(s, text.mutableBytes, n, NO)) {
+            if (output)
+                *output = [[NSString alloc] initWithData:text encoding:NSUTF8StringEncoding];
+            rc = kind == 0 ? (int)ntohl(r[2]) : -1;
+        }
+    }
+    close(s);
+    return rc;
+}
+/* The agent may not have polled yet, or a short command holds it: 3 s of tries. */
+static int agent_request_soon(const char *path, uint32_t op, NSData *body, unsigned seconds, NSString **output) {
+    int rc = -1;
+    for (int k = 0; k < 12; k++) {
+        NSString *o = nil;
+        rc = agent_request(path, op, body, seconds, &o);
+        if (output)
+            *output = o;
+        if (!rc || !([o containsString:@"not polling"] || [o containsString:@"another command is active"]))
+            break;
+        usleep(250000);
+    }
+    return rc;
+}
+static NSData *argv_body(NSArray<NSString *> *argv) {
+    NSMutableData *body = [NSMutableData data];
+    uint32_t v = htonl((uint32_t)argv.count);
+    [body appendBytes:&v length:4];
+    for (NSString *a in argv) {
+        NSData *d = [a dataUsingEncoding:NSUTF8StringEncoding];
+        v = htonl((uint32_t)d.length);
+        [body appendBytes:&v length:4];
+        [body appendData:d];
+    }
+    return body;
+}
+static void force_stop(void) {
+    if (!config)
+        return;
+    atomic_store(config->stop, 1);
+    PtInputEvent release = {.type = PT_INPUT_RELEASE};
+    pt_input_send(config->input, &release); /* no held keys across; wakes the CPU */
+}
+static void offer_force(UIViewController *vc, NSString *detail) {
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:@"Shut Down Mac OS X"
+                         message:[NSString stringWithFormat:@"%@ Show its shutdown dialog (as the power key does), or "
+                                                            @"force it: forcing stops the machine at once, and what Mac OS X "
+                                                            @"has not yet written to its disk is lost.",
+                                                            detail ?: @"Ptolemy Tools aren't running in Mac OS X, so it "
+                                                                      @"can't be asked directly."]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"Show Shut Down Dialog"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *x) {
+                                            (void)x;
+                                            send_key(0x66, 1); /* Keyboard Power: Restart, Sleep, Shut Down */
+                                            send_key(0x66, 0);
+                                        }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Force Shut Down"
+                                          style:UIAlertActionStyleDestructive
+                                        handler:^(UIAlertAction *x) {
+                                            (void)x;
+                                            force_stop();
+                                        }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    UIViewController *top = vc;
+    while (top.presentedViewController)
+        top = top.presentedViewController;
+    [top presentViewController:a animated:YES completion:nil];
+}
+static _Atomic int shutdown_asked;
+static void shut_down(UIViewController *vc) {
+    if (!config) {
+        tell(vc, @"No machine is running", nil);
+        return;
+    }
+    if (!config->agent_socket || atomic_load(&shutdown_asked)) {
+        offer_force(vc, atomic_load(&shutdown_asked) ? @"Mac OS X was asked and is still running: an application may be "
+                                                       @"waiting for you, or the request was cancelled."
+                                                     : nil);
+        return;
+    }
+    atomic_store(&shutdown_asked, 1);
+    char *path = strdup(config->agent_socket);
+    /* Mac OS X 10.2's System Events has no shut down: before 10.3 (sysv 0x1030) the Finder is asked */
+    NSData *body = argv_body(@[
+        @"/usr/bin/osascript", @"-e", @"if (system attribute \"sysv\") < 4144 then", @"-e",
+        @"tell application \"Finder\" to shut down", @"-e", @"else", @"-e",
+        @"run script \"tell application \\\"System Events\\\" to shut down\"", @"-e", @"end if"
+    ]);
+    __weak UIViewController *weak = vc;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *out = nil;
+        int rc = agent_request_soon(path, 1, body, 60, &out);
+        free(path);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSString *text = [out stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+            fprintf(stderr, "ptolemy (iOS): asked Mac OS X to shut down: rc=%d %s\n", rc, text.UTF8String);
+            /* a refusal by the host end: nothing reached the guest; a timeout may mean it is on its way down */
+            BOOL refused = rc < 0 && (!out || [out containsString:@"not polling"] ||
+                                      [out containsString:@"another command"] || [out containsString:@"invalid"]);
+            if (rc > 0 || refused) {
+                atomic_store(&shutdown_asked, 0);
+                if (weak)
+                    offer_force(weak, rc > 0 ? [NSString stringWithFormat:@"Mac OS X did not accept the request (%@).", text]
+                                             : nil);
+            }
+        });
+    });
+}
+/* Ptolemy Tools: the desktop's PtolemyTools.dmg as a disc, made by tools/build-ios.sh (an HFS+/ISO hybrid, so modes
+ * survive); its install.command installs them for the user, and the agent starts at the next login. */
+static void install_tools(UIViewController *vc) {
+    NSString *iso = [NSBundle.mainBundle pathForResource:@"PtolemyTools" ofType:@"iso"];
+    if (!iso) {
+        tell(vc, @"No Ptolemy Tools in this app",
+             @"Build it on a Mac with Ptolemy installed (tools/build-ios.sh takes /Applications/Ptolemy.app's "
+             @"PtolemyTools.dmg, or PT_IOS_TOOLS).");
+        return;
+    }
+    change_disc(vc, iso, NO, ^{
+        tell(vc, @"Ptolemy Tools",
+             @"The disc “Ptolemy Tools” is on the Mac's desktop. Open it and double-click install.command; "
+             @"when it's done, log out and back in (Apple menu). Then Shut Down asks Mac OS X directly.");
+    });
+}
+
 /* Before machines: a disk in Documents itself becomes a machine of its own (with the NVRAM, and the disc inserted). */
 static void migrate(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -1976,6 +2155,7 @@ static void *engine(void *arg) {
     fflush(stderr);
     dispatch_async(dispatch_get_main_queue(), ^{
         NSString *why = rc == PT_EXIT_RESTART ? @"The machine restarts: open Ptolemy again to continue."
+                        : rc == 0              ? @"Mac OS X has shut down."
                                               : [NSString stringWithFormat:@"The machine stopped (code %d). "
                                                                            @"session.log in Ptolemy's folder has the details.",
                                                                            rc];
@@ -1995,6 +2175,8 @@ static void *engine(void *arg) {
 /* One machine per process (firmware.c's state): the library gives way to the machine's window for good. */
 static void launch(PTMachine *m) {
     running = m;
+    chdir(NSTemporaryDirectory().fileSystemRepresentation); /* the Tools socket is ./.ptolemy-agent/window.PID */
+    setenv("PT_AGENT_HOME", ".", 1);
     read_env([m.dir stringByAppendingPathComponent:@"ptolemy-env.txt"]);
     choose_mode(big_screen(main_window.rootViewController.view));
     controller = [PTViewController new];
