@@ -516,7 +516,8 @@ toolbar, quit), and on a big,
 near-square screen
 (an open iPhone Duo) a laptop button: the machine as a PowerBook G4 Titanium held open, its 1152 x 768 screen in the
 lid above the fold and a multi-touch keyboard (a tapped modifier holds for the next key) and trackpad with its button
-on the deck below. Send Files puts the chosen files and folders on a CD (ISO 9660 with Joliet names, written on the
+on the deck below; under the lid's screen goes the user's badge image (`lid-badge.png` in a machine's folder or in
+Documents; the Edit screen picks one) or else a label (the machine's name unless set). Send Files puts the chosen files and folders on a CD (ISO 9660 with Joliet names, written on the
 phone) named "Files" in the drive: the desktop's Send Files needs Ptolemy Tools in the guest, which only the Mac
 installs. Mac OS X holds the drive while a disc is mounted: eject it there before changing discs. Install Ptolemy
 Tools puts the desktop's `PtolemyTools.dmg` in the drive as a disc (`tools/build-ios.sh` makes it, an HFS+/ISO hybrid,

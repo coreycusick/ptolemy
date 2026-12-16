@@ -529,6 +529,8 @@ static void titanium(CGContextRef g, CGRect r, BOOL lid) {
 /* The lid: a titanium frame, the dark bezel, and the 15.2" wide screen (3:2) where the guest's image goes. */
 @interface PTLidView : UIView
 @property(nonatomic, readonly) CGRect screenRect;
+@property(nonatomic, strong) UIImage *badge; /* the user's image under the screen, else */
+@property(nonatomic, copy) NSString *label;  /* a line of text there; neither: the bezel alone */
 @end
 @implementation PTLidView
 - (instancetype)initWithFrame:(CGRect)f {
@@ -543,10 +545,19 @@ static void titanium(CGContextRef g, CGRect r, BOOL lid) {
     CGFloat m = fmax(6, b.size.width * 0.03);
     return CGRectInset(b, m, m);
 }
-- (CGRect)screenRect {
+/* The bezel less its border and the strip under the screen. */
+- (CGRect)screenArea {
     CGRect z = self.bezelRect;
     CGFloat in = fmax(4, z.size.width * 0.018);
     CGRect a = CGRectInset(z, in, in);
+    a.size.height -= self.stripHeight;
+    return a;
+}
+- (CGFloat)stripHeight {
+    return fmax(14, self.bezelRect.size.height * 0.075);
+}
+- (CGRect)screenRect {
+    CGRect a = self.screenArea;
     CGFloat w = a.size.width, h = w / 1.5;
     if (h > a.size.height) {
         h = a.size.height;
@@ -564,6 +575,36 @@ static void titanium(CGContextRef g, CGRect r, BOOL lid) {
     [rgb(0x000000, 0.5) setStroke];
     bezel.lineWidth = 1;
     [bezel stroke];
+    /* under the screen: the badge, scaled to fit the strip, or the label in thin silver letters */
+    CGRect sr = self.screenRect, z = self.bezelRect;
+    CGFloat top = CGRectGetMaxY(sr), bottom = CGRectGetMaxY(z);
+    CGRect strip = CGRectMake(z.origin.x, top, z.size.width, bottom - top);
+    if (self.badge && self.badge.size.width > 0 && self.badge.size.height > 0) {
+        CGFloat h = strip.size.height * 0.62, w = h * self.badge.size.width / self.badge.size.height;
+        if (w > z.size.width * 0.5) {
+            w = z.size.width * 0.5;
+            h = w * self.badge.size.height / self.badge.size.width;
+        }
+        [self.badge drawInRect:CGRectMake(floor(CGRectGetMidX(strip) - w / 2), floor(CGRectGetMidY(strip) - h / 2), w, h)];
+    } else if (self.label.length) {
+        CGFloat size = strip.size.height * 0.42;
+        NSDictionary *at = @{
+            NSFontAttributeName : [UIFont systemFontOfSize:size weight:UIFontWeightLight],
+            NSForegroundColorAttributeName : rgb(0xC9CCCF, 0.85),
+            NSKernAttributeName : @(size * 0.06)
+        };
+        CGSize ts = [self.label sizeWithAttributes:at];
+        [self.label drawAtPoint:CGPointMake(floor(CGRectGetMidX(strip) - ts.width / 2), floor(CGRectGetMidY(strip) - ts.height / 2))
+                 withAttributes:at];
+    }
+}
+- (void)setBadge:(UIImage *)badge {
+    _badge = badge;
+    [self setNeedsDisplay];
+}
+- (void)setLabel:(NSString *)label {
+    _label = [label copy];
+    [self setNeedsDisplay];
 }
 @end
 
@@ -1318,6 +1359,19 @@ static NSString *choice_name(NSArray<NSArray<NSString *> *> *list, NSString *key
 }
 - (NSString *)nic {
     return self.settings[@"nic"] ?: @"rtl";
+}
+/* The lid's badge: lid-badge.png in the machine's folder, else in Documents (for every machine). */
+- (NSString *)badgePath {
+    for (NSString *dir in @[ self.dir, documents() ]) {
+        NSString *p = [dir stringByAppendingPathComponent:@"lid-badge.png"];
+        if ([NSFileManager.defaultManager fileExistsAtPath:p])
+            return p;
+    }
+    return nil;
+}
+/* The lid's label when there is no badge: the machine's name unless set ("" for none). */
+- (NSString *)lidLabel {
+    return self.settings[@"lid-label"] ?: self.name;
 }
 - (void)save {
     [self.settings writeToFile:[self.dir stringByAppendingPathComponent:@"machine.plist"] atomically:YES];
@@ -2180,6 +2234,10 @@ static void launch(PTMachine *m) {
     read_env([m.dir stringByAppendingPathComponent:@"ptolemy-env.txt"]);
     choose_mode(big_screen(main_window.rootViewController.view));
     controller = [PTViewController new];
+    [controller loadViewIfNeeded];
+    NSString *badge = m.badgePath;
+    controller.lid.badge = badge ? [UIImage imageWithContentsOfFile:badge] : nil;
+    controller.lid.label = m.lidLabel;
     [UIView transitionWithView:main_window
                       duration:0.3
                        options:UIViewAnimationOptionTransitionCrossDissolve
@@ -2211,6 +2269,10 @@ static void launch(PTMachine *m) {
     UIButton *_disc, *_cpuButton, *_gpuButton, *_nicButton;
     NSString *_chosenDisc, *_cpu, *_gpu, *_nic;
     UITableViewCell *_deleteCell;
+    UITextField *_lidLabel;
+    UIButton *_badgeButton;
+    NSURL *_pendingBadge; /* chosen, copied in on Save */
+    BOOL _removeBadge;
 }
 - (instancetype)init {
     return [super initWithStyle:UITableViewStyleInsetGrouped];
@@ -2318,6 +2380,16 @@ static void launch(PTMachine *m) {
     _disc.titleLabel.adjustsFontSizeToFitWidth = YES;
     [self updateDisc];
     [self updateVRAM];
+    _lidLabel = [UITextField new];
+    _lidLabel.placeholder = m ? @"None" : @"The machine's name";
+    _lidLabel.text = m ? m.lidLabel : nil;
+    _lidLabel.clearButtonMode = UITextFieldViewModeWhileEditing;
+    _lidLabel.autocorrectionType = UITextAutocorrectionTypeNo;
+    _lidLabel.textAlignment = NSTextAlignmentRight;
+    _badgeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _badgeButton.showsMenuAsPrimaryAction = YES;
+    _badgeButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentTrailing;
+    [self updateBadge];
     _deleteCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     _deleteCell.textLabel.text = @"Delete Machine…";
     _deleteCell.textLabel.textColor = UIColor.systemRedColor;
@@ -2355,8 +2427,62 @@ static void launch(PTMachine *m) {
                     @"Mac OS 9 have no driver for the Realtek card: choose Apple GMAC for them.",
         @"cells" : @[ [self row:@"Internet" control:_network], [self row:@"Adapter" control:_nicButton] ]
     }];
+    [_sections addObject:@{
+        @"title" : @"PowerBook Lid",
+        @"footer" : @"Under the screen in the PowerBook look: your badge image, scaled to fit, or else the label (empty "
+                    @"for none). A lid-badge.png in Ptolemy's folder is every machine's badge.",
+        @"cells" : @[ [self row:@"Badge" control:_badgeButton], [self row:@"Label" control:_lidLabel] ]
+    }];
     if (m)
         [_sections addObject:@{@"cells" : @[ _deleteCell ]}];
+}
+- (BOOL)hasOwnBadge {
+    if (_removeBadge)
+        return NO;
+    if (_pendingBadge)
+        return YES;
+    return self.machine && [NSFileManager.defaultManager fileExistsAtPath:[self.machine.dir stringByAppendingPathComponent:@"lid-badge.png"]];
+}
+- (void)updateBadge {
+    BOOL own = self.hasOwnBadge;
+    BOOL shared = [NSFileManager.defaultManager fileExistsAtPath:[documents() stringByAppendingPathComponent:@"lid-badge.png"]];
+    [_badgeButton setTitle:own ? @"This Machine's" : shared ? @"Ptolemy Folder's" : @"None" forState:UIControlStateNormal];
+    __weak PTMachineEditController *weak = self;
+    NSMutableArray *items = [NSMutableArray arrayWithObject:[UIAction actionWithTitle:@"Choose Image\u2026"
+                                                                                image:[UIImage systemImageNamed:@"photo"]
+                                                                           identifier:nil
+                                                                              handler:^(UIAction *a) {
+                                                                                  (void)a;
+                                                                                  [weak chooseBadge];
+                                                                              }]];
+    if (own) {
+        UIAction *remove = [UIAction actionWithTitle:@"Remove"
+                                               image:[UIImage systemImageNamed:@"trash"]
+                                          identifier:nil
+                                             handler:^(UIAction *a) {
+                                                 (void)a;
+                                                 PTMachineEditController *s2 = weak;
+                                                 if (!s2)
+                                                     return;
+                                                 s2->_pendingBadge = nil;
+                                                 s2->_removeBadge = YES;
+                                                 [s2 updateBadge];
+                                             }];
+        remove.attributes = UIMenuElementAttributesDestructive;
+        [items addObject:remove];
+    }
+    _badgeButton.menu = [UIMenu menuWithChildren:items];
+}
+- (void)chooseBadge {
+    __weak PTMachineEditController *weak = self;
+    pick(self, @[ UTTypeImage ], NO, ^(NSArray<NSURL *> *urls) {
+        PTMachineEditController *s2 = weak;
+        if (!s2 || !urls.count)
+            return;
+        s2->_pendingBadge = urls.firstObject;
+        s2->_removeBadge = NO;
+        [s2 updateBadge];
+    });
 }
 - (void)updateVRAM {
     BOOL fixed = [_gpu isEqualToString:@"7500"]; /* 64 MB at most */
@@ -2496,6 +2622,21 @@ static void launch(PTMachine *m) {
     m.settings[@"vram-mb"] = _vram.selectedSegmentIndex ? @256 : @128;
     m.settings[@"network"] = @(_network.on);
     m.settings[@"nic"] = _nic;
+    NSString *label = [_lidLabel.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] ?: @"";
+    if ([label isEqualToString:m.name] || (!self.machine && !label.length))
+        [m.settings removeObjectForKey:@"lid-label"]; /* follows the name */
+    else
+        m.settings[@"lid-label"] = label;
+    NSString *own = [m.dir stringByAppendingPathComponent:@"lid-badge.png"];
+    if (_removeBadge || _pendingBadge)
+        [fm removeItemAtPath:own error:nil];
+    if (_pendingBadge) { /* as PNG, whatever it was */
+        UIImage *img = [UIImage imageWithContentsOfFile:_pendingBadge.path];
+        NSData *png = img ? UIImagePNGRepresentation(img) : nil;
+        if (png)
+            [png writeToFile:own atomically:YES];
+        [fm removeItemAtURL:_pendingBadge error:nil];
+    }
     [m save];
     void (^done)(void) = self.done;
     [self dismissViewControllerAnimated:YES completion:done];
