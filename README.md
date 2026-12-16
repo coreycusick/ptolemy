@@ -2,6 +2,28 @@
 
 # Ptolemy
 
+> **This fork is Ptolemy for iOS** (branch `softmmu`, the default here). The same engine, without
+> Hypervisor.framework, as an iPhone and iPad app: Mac OS X for PowerPC on the phone, made first for the iPhone Duo.
+> The desktop app below is upstream's ([dadanobel/ptolemy](https://github.com/dadanobel/ptolemy)).
+>
+> - **No hypervisor needed.** Epicycle's PowerPC-to-ARM64 JIT runs as ordinary code with a software MMU
+>   ([how](#without-a-hypervisor-the-software-mmu-softmmu-branch)); on iOS 26 phones with TXM, StikDebug's
+>   `universal.js` prepares its code memory. Without JIT, machines can still run in the interpreter, more slowly,
+>   after a warning.
+> - **A library of machines.** Each with its own disk (blank ones are made on the phone), install disc, processor
+>   (G3 750, G4 7400, 7447A, 7455), memory, Radeon 9700, 9000 or 7500, and network (the phone's connection, through
+>   its own NAT), all on an Edit screen. Discs are imported from Files and can be changed while the machine runs.
+> - **Touch, keyboard and pointer.** One finger is the mouse, two fingers tap a right click; a keyboard button; a
+>   hardware keyboard, mouse or trackpad as they are.
+> - **The screen your way.** Fit, whole multiples, stretch or actual pixels; the guest's screen size per machine.
+> - **Laptop mode on a big screen.** On an open iPhone Duo the machine becomes a laptop: its screen in the lid above
+>   the fold, a multi-touch keyboard and trackpad below. Skins, a badge picture or label under the screen, and a
+>   screen you can move and resize over the skin.
+> - **Files and Ptolemy Tools.** Send Files puts files and folders on a CD for the Mac; with Ptolemy Tools installed
+>   (from a disc the app carries), Get Files brings them back to Files and Shut Down asks Mac OS X to shut down.
+>
+> Build it with `sh build.sh --ios` and install the `.ipa` with SideStore or AltStore; [the details](#ios).
+
 [docs/open_letter.md](docs/open_letter.md): An Open Letter on the Use of AI in the Project
 
 Ptolemy is a PowerPC Mac emulator for Apple silicon. It runs Mac OS 9.2.2 and Mac OS X from 10.0 to Leopard
@@ -499,7 +521,8 @@ that engine as `build/ptolemy-engine-softmmu`; one CPU, so not the Dual G4.
 ### iOS
 
 `sh build.sh --ios` (`tools/build-ios.sh`; `PT_IOS_SDK=iphonesimulator` for the Simulator) builds the same engine
-into an iOS app (its icon `ios/AppIcon-1024.png`, Ptolemy's icon made full-bleed, through actool), `build/ios/<sdk>/Ptolemy.app` and `Ptolemy.ipa`: `src/ios/ptolemy_ios.m` takes the place of the
+into an iOS app, `build/ios/<sdk>/Ptolemy.app` and `Ptolemy.ipa` (its icon `ios/AppIcon-1024.png`, Ptolemy's icon
+made full-bleed, through actool): `src/ios/ptolemy_ios.m` takes the place of the
 Mac's window and launcher (a Metal view with the window's shaders; touch as the mouse, two-finger tap a right click,
 three-finger tap the on-screen keyboard; a hardware keyboard, mouse or trackpad as they are). JIT code is written
 through one mapping and runs from a second, read-execute one (`PT_JIT_MIRROR`, the default on iOS); the app needs JIT
