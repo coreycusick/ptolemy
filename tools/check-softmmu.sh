@@ -74,12 +74,14 @@ same str X=1 # lswx/stswx: the interpreter's hash (63 for the GNU-built program;
 same vmsum PT_G4=1 PT_VMX_NEON=1 PT_VMX_MHADD=1
 same vmxops PT_G4=1 PT_VMX_NEON=1 PT_VMX_INT2=1
 echo "== time: membench (loads and stores), host mappings against the software TLB"
-if [ "$(uname -s)" = Linux ]; then
+if [ "$(uname -s)" = Linux ]; then # (host mappings: Linux only; GNU date for the fractions)
     t0=$(date +%s.%N); $B/pt "$T/bin/membench.elf"; r0=$?; t1=$(date +%s.%N)
     echo "  host mappings: $(echo "$t1 - $t0" | bc) s (exit $r0)"
+    t0=$(date +%s.%N); PT_SOFTMMU=1 $B/pt "$T/bin/membench.elf"; r1=$?; t1=$(date +%s.%N)
+    echo "  software TLB:  $(echo "$t1 - $t0" | bc) s (exit $r1)"
+else
+    time env PT_SOFTMMU=1 $B/pt "$T/bin/membench.elf"
 fi
-t0=$(date +%s.%N); PT_SOFTMMU=1 $B/pt "$T/bin/membench.elf"; r1=$?; t1=$(date +%s.%N)
-echo "  software TLB:  $(echo "$t1 - $t0" | bc) s (exit $r1)"
 echo "== stats (sys2: MMU on)"
 PT_SOFTMMU=1 PT_STATS=1 $B/pt -s "$T/bin/sys2.elf" 2>&1 > /dev/null | grep -E "softmmu|DSI" | tee "$B/stats.txt"
 echo "passed $pass, failed $fail"
