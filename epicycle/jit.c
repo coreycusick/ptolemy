@@ -935,27 +935,23 @@ static void crbit_to(int d, int bi) { // CR bit bi -> wd (0/1); clobbers x16 if 
 static void jump_dyn(
         void) { // jump to w16 with the MSR in w17 (the mode may have changed): the mode's TTBR0 and the cache key follow the MSR
     strw(T0, ENV, OFF(pc)); // call after flush_cache_regs(): x15, x18, x19 (cache pool) are free here
-    const uint32_t r18 = jit_vm_buf ? 18 : 25; // without the VM x18 may be the host's (Darwin): x25, the TLB's scratch
     ldrx(15, ENV, OFF(jc_epoch)); // another mode or address space: the first-level jump cache's cells are not its code
     E(0x91000400 | 15u << 5 | 15);
     strx(15, ENV, OFF(jc_epoch));
     ubfm(15, T1, 4, 4);
-    ubfm(r18, T1, 14, 14);
-    op3(ANDw, r18, r18, 15);
-    op3(ADDw, 15, 15, r18); // k = DR ? 1 + PR : 0
+    ubfm(18, T1, 14, 14);
+    op3(ANDw, 18, 18, 15);
+    op3(ADDw, 15, 15, 18); // k = DR ? 1 + PR : 0
     strw(15, ENV, OFF(ttbr_k));
     E(0x8B000000 | 15u << 16 | 3u << 10 | ENV << 5 | 15);
-    if (jit_vm_buf) {
-        ldrx(15, 15, OFF(ttbr));
-        E(0xD5182000 | 15);
-        E(0xD5033FDF); // msr ttbr0_el1; isb
-    } else
-        ldrx(MEM, 15, OFF(ttbr)); // PT_SOFTMMU: the mode's TLB (softmmu.c keeps ttbr[] its tables)
-    ubfm(r18, T1, 5, 5);
+    ldrx(15, 15, OFF(ttbr));
+    E(0xD5182000 | 15);
+    E(0xD5033FDF); // msr ttbr0_el1; isb
+    ubfm(18, T1, 5, 5);
     ubfm(19, T1, 14, 14);
-    E(ORRw | 19u << 16 | 1u << 10 | r18 << 5 | 19); // w19 = PR << 1 | IR
+    E(ORRw | 19u << 16 | 1u << 10 | 18 << 5 | 19); // w19 = PR << 1 | IR
     uint32_t *b = cp;
-    E(0x34000000 | r18); // IR=0: no SR in the key
+    E(0x34000000 | 18); // IR=0: no SR in the key
     ubfm(15, T0, 28, 31);
     E(0x8B000000 | 15u << 16 | 2u << 10 | ENV << 5 | 15);
     ldrw(15, 15, OFF(sr));
@@ -1021,18 +1017,11 @@ static int ea_x(int a, int b) {
  * access faults in a 4 GiB PROT_NONE reservation and the environment fills the entry and retries, emulates a device or
  * a page-crossing access, or delivers the DSI (softmmu.c). */
 int jit_softmmu;
-/* rfi, sc, mtmsr and twi change the mode in JIT code (jump_dyn): in the VM by TTBR0, with PT_SOFTMMU by x28. */
-static int jit_inline_mode(void) {
-    return jit_vm_buf || jit_softmmu;
-}
 unsigned jit_sm_bits = 12; // 2^bits entries per table (8 <= bits <= 20)
 /* The environment's fill of a miss (softmmu.c sm_miss): the addend for EA's page, or the poison base. NULL: no stub,
  * every miss faults. */
 uint64_t (*jit_sm_miss)(CPU *c, uint32_t ea, uint32_t info, const uint8_t *frame);
 static uint32_t *sm_stub; // saves the JIT's registers, calls jit_sm_miss (sm_stub_emit)
-/* The environment's counter is CNTVCT_EL0 as JIT code reads it (nohv.c): mftb and mfdec stay in JIT code without the
- * VM too. */
-int jit_cntvct;
 enum {
     SMB = 24,
     SMT = 25
@@ -1493,7 +1482,7 @@ static void fp_move(unsigned xo, int d, int b) {
  * bits, the MSR keeps ME and IP, on to the vector (at 0xFFF00000 with IP). Outside the VM, with MSR.ILE or a pending
  * icbi list: exit why at pc (X_INTERP: the interpreter). Clobbers w16, w17, w30. */
 static void exception(uint32_t pc, uint32_t vec, uint32_t bits, int why) {
-    if (!(jsys == 2 || (jsys && vm_sc == 2)) || !jit_inline_mode() || !vm_sc) {
+    if (!(jsys == 2 || (jsys && vm_sc == 2)) || !jit_vm_buf || !vm_sc) {
         exit_why(pc, why);
         return;
     }
@@ -5120,7 +5109,7 @@ static int tr(uint32_t in, uint32_t pc) {
             fix(br, cp);
             return 0;
         }
-        if (xo == 50 && (jsys == 2 || (jsys && vm_rfi == 2)) && jit_inline_mode() && !kpr &&
+        if (xo == 50 && (jsys == 2 || (jsys && vm_rfi == 2)) && jit_vm_buf && !kpr &&
             vm_rfi) { // rfi in the VM: MSR <- SRR1, jump to SRR0 with the mode's TTBR
             ldrw(T0, ENV, OFF(icbi_n));
             uint32_t *s1 = cp;
@@ -5270,7 +5259,7 @@ static int tr(uint32_t in, uint32_t pc) {
         unsigned to = in >> 21 & 31;
         if (!to)
             return 0; // never traps
-        if (!(jsys == 2 || (jsys && vm_sc == 2)) || !jit_inline_mode() || !vm_sc)
+        if (!(jsys == 2 || (jsys && vm_sc == 2)) || !jit_vm_buf || !vm_sc)
             return -1;
         uint32_t *skip = NULL;
         if (to != 31) { // TO 16 8 4 2 1: < > = signed, < > unsigned
@@ -5768,7 +5757,7 @@ static int tr(uint32_t in, uint32_t pc) {
             strw(T1, ENV, OFF(irq));
             exit_why(pc + 4, X_MODE);
             fix(b1, cp);
-            if ((jsys == 2 || (jsys && vm_msr == 2)) && jit_inline_mode() &&
+            if ((jsys == 2 || (jsys && vm_msr == 2)) && jit_vm_buf &&
                 vm_msr) { // IR/DR/PR change in the VM: like rfi, to pc + 4 with the mode's TTBR
                 movw(T0, ~(uint32_t)(MSR_EE | MSR_FP | MSR_ME | MSR_FE0 | MSR_FE1 | MSR_RI | MSR_IP | MSR_PMM | MSR_IR |
                                      MSR_DR | MSR_PR | vm_vec));
@@ -5868,51 +5857,14 @@ static int tr(uint32_t in, uint32_t pc) {
             return 0;
         }
         case 597:
-        case 725: { // lswi/stswi: n bytes at EA (rA|0): zbase, or each word through the TLB (PT_SOFTMMU)
-            if (!zbase && !jit_softmmu)
+        case 725: { // lswi/stswi: n bytes at EA (rA|0), zbase only
+            if (!zbase)
                 return -1;
             int n = B ? B : 32;
             if (A)
                 mov32(T2, src(A, T0));
             else
                 movw(T2, 0);
-            if (!zbase) { /* EA + i in w16, the access through sm_base; a DSI on a later word leaves the earlier
-                           * registers loaded (or bytes stored), which the architecture allows: the instruction runs
-                           * again from the start */
-                for (int i = 0; i < n; i += 4) {
-                    int r = (D + i / 4) & 31, k = n - i < 4 ? n - i : 4;
-                    if (xo == 597) {
-                        if (k == 4) {
-                            addi32(T0, T2, i);
-                            mem(1, 4, T1, (Addr){T0, 0});
-                            E(REVw | T1 << 5 | T1);
-                        } else {
-                            movw(T1, 0);
-                            for (int j = 0; j < k; j++) {
-                                addi32(T0, T2, i + j);
-                                mem(1, 1, T0, (Addr){T0, 0}); // ldrb w16, [x24, w16, uxtw]
-                                E(ORRw | T0 << 16 | (uint32_t)(24 - 8 * j) << 10 | T1 << 5 | T1);
-                            }
-                        }
-                        put(r, T1);
-                    } else {
-                        int v = src(r, T1);
-                        if (k == 4) {
-                            E(REVw | (uint32_t)v << 5 | T1);
-                            addi32(T0, T2, i);
-                            mem(0, 4, T1, (Addr){T0, 0});
-                        } else {
-                            mov32(T1, v);
-                            for (int j = 0; j < k; j++) {
-                                E(0x13800000u | T1 << 16 | 24u << 10 | T1 << 5 | T1); // ror w17, w17, #24: byte j low
-                                addi32(T0, T2, i + j);
-                                mem(0, 1, T1, (Addr){T0, 0});
-                            }
-                        }
-                    }
-                }
-                return 0;
-            }
             for (int i = 0; i < n; i += 4) {
                 int r = (D + i / 4) & 31, k = n - i < 4 ? n - i : 4;
                 if (xo == 597) {
@@ -6184,7 +6136,7 @@ static int tr(uint32_t in, uint32_t pc) {
                 exit_why(pc + 4, X_MTDEC); /* The board must rearm its alarm before the next instruction. */
                 return 1;
             }
-            if (jsys == 2 && (jit_vm_buf || jit_cntvct) &&
+            if (jsys == 2 && jit_vm_buf &&
                 ((xo != 467 && (spr == 268 || spr == 269)) ||
                  (xo == 339 && spr == 22 && !kpr))) { // TB from the VM counter: tb_a + (CNTVCT * tb_m) >> 32
                 E(0xD53BE040 | T0);
