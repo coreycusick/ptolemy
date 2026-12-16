@@ -74,9 +74,9 @@ unit src/ios/stubs_ios.c
 echo "== linking"
 rm -rf "$APP"
 mkdir -p "$APP"
-$CXX $objs -framework UIKit -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation \
+$CXX $objs -framework UIKit -framework Metal -framework QuartzCore -framework Foundation \
     -framework CoreGraphics -framework AudioToolbox -framework AVFoundation -framework CoreMedia -framework CoreVideo \
-    -framework VideoToolbox -framework ImageIO -framework CoreText -framework IOSurface -lc++ -o "$APP/Ptolemy"
+    -framework VideoToolbox -framework ImageIO -framework CoreText -framework IOSurface -o "$APP/Ptolemy"
 ID=${PT_IOS_BUNDLE_ID:-com.coreycusick.ptolemy}
 cat > "$APP/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
