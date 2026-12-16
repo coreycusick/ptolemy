@@ -4018,8 +4018,11 @@ static void launch(PTMachine *m) {
 }
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
     (void)tv;
-    return s == 1 ? @"Tap a machine to start it, Edit for its disc, processor, graphics, memory and network. Add discs "
-                    @"with the disc button, or copy them into Ptolemy's folder (Files: On My iPhone > Ptolemy)."
+    NSString *build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?";
+    return s == 1 ? [NSString stringWithFormat:@"Tap a machine to start it, Edit for its disc, processor, graphics, memory "
+                                               @"and network. Add discs with the disc button, or copy them into Ptolemy's "
+                                               @"folder (Files: On My iPhone > Ptolemy).\n\nPtolemy build %@",
+                                               build]
                   : nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
